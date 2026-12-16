@@ -9,7 +9,20 @@ const { UA_DESKTOP } = require('./util');
 // benefit of splitting the file up in the first place. The ceiling is per
 // host and generous, because several downloads from one CDN, each with a
 // full pool of workers, should run side by side rather than queue.
-const AGENT_OPTS = { keepAlive: true, maxSockets: 128, keepAliveMsecs: 15000 };
+// Thirty downloads at once, each with up to thirty-two workers, is far more
+// than any one host will ever be asked for — but several of them landing on
+// the same CDN is ordinary, and a ceiling that queues those workers behind
+// each other turns parallelism into a waiting room. Free sockets are kept so
+// a finished worker's connection is there for the next one, and the newest
+// socket is handed out first, which keeps the warm ones warm.
+const AGENT_OPTS = {
+  keepAlive: true,
+  maxSockets: 384,
+  maxFreeSockets: 64,
+  keepAliveMsecs: 15000,
+  scheduling: 'lifo',
+  timeout: 90000,
+};
 const agents = {
   'http:': new http.Agent(AGENT_OPTS),
   'https:': new https.Agent(AGENT_OPTS),

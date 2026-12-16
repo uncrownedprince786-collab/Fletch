@@ -77,6 +77,56 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
     await dl.stopSeeding();
     check(true, 'released the torrent without hanging');
+
+    // --- pause, then resume ------------------------------------------------
+    // A paused torrent stays in the client. The queue throws the downloader
+    // away and builds a new one for the resume, which finds that torrent and
+    // reuses it — and used never to call resume() on it, so the download sat
+    // at whatever percentage it stopped at and never moved again. A hang here
+    // is the regression, so the resume is raced against a deadline rather
+    // than left to the suite's own timeout.
+    const resumeDir = path.join(home, 'resumed');
+    const first = new TorrentDownload({
+      url: seeded.magnetURI,
+      dir: resumeDir,
+      announce: [],
+      addPeers: [`127.0.0.1:${port}`],
+      metadataTimeout: 45000,
+    });
+    const firstRun = first.start();
+    // Pause the moment the torrent exists, not on the first progress tick:
+    // three megabytes over loopback is gone inside the half-second between
+    // ticks, and a torrent that finished was never paused to begin with.
+    let running = false;
+    for (let i = 0; i < 2000 && !running; i += 1) {
+      if (first.torrent) running = true;
+      else await wait(5);
+    }
+    check(running, 'the torrent was added to the client');
+    first.pause();
+    const stopped = await firstRun;
+    check(Boolean(stopped && stopped.paused), 'pausing a torrent resolves as paused');
+    check(Boolean(first.torrent && first.torrent.paused !== false),
+      'and the torrent itself is paused, not merely forgotten');
+
+    const second = new TorrentDownload({
+      url: seeded.magnetURI,
+      dir: resumeDir,
+      announce: [],
+      addPeers: [`127.0.0.1:${port}`],
+      metadataTimeout: 45000,
+    });
+    const finished = await Promise.race([
+      second.start(),
+      wait(60000).then(() => null),
+    ]);
+    check(Boolean(finished && finished.filePath),
+      finished ? 'the resumed torrent finished' : 'the resumed torrent finished (it hung instead)');
+    const resumedHash = finished && fs.existsSync(finished.filePath)
+      ? crypto.createHash('sha256').update(fs.readFileSync(finished.filePath)).digest('hex')
+      : '';
+    check(resumedHash === EXPECTED, 'and the resumed file matches the seeded one byte for byte');
+    await second.stopSeeding();
   } catch (err) {
     console.error('ERROR:', err.stack || err.message);
     failed++;

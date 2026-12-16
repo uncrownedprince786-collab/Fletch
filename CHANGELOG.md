@@ -1,5 +1,66 @@
 # Changelog
 
+## 1.4.0
+
+The release about pausing, and about picking things out of a long list.
+
+- **Pause and resume actually work now.** Pausing a download and starting it
+  again was the headline complaint, and it turned out to be three separate
+  faults wearing one coat. After a "Pause all", resuming a single download put
+  it back in the queue, where the global pause gate refused to let it out, so it
+  sat there for good. Pause itself did nothing at all unless the download
+  happened to be moving bytes at that exact moment: during the first look at a
+  link, between the parts of a merge, inside the final remux, it was ignored and
+  the download carried on. And a quick pause-then-resume let the dying run tear
+  down the new one on its way out, leaving a download that ran but answered to
+  no button. All three are fixed, and the suite now pauses and resumes each kind
+  of download — plain HTTP, HLS, DASH, torrents, yt-dlp — and checks the
+  finished file byte for byte against one that was never interrupted.
+- **Resuming re-uses what was already downloaded.** Streams used to start their
+  part file from scratch every time, so a resume quietly re-fetched everything
+  it already had. HLS and DASH now keep a note of which segments landed and ask
+  only for the rest: a half-finished stream resumed after 12 of 24 segments
+  fetched 12. Plain HTTP resumes used to be matched by URL, so any link that
+  carries a signature — most video, most file hosts — looked like a different
+  file on the second attempt and threw the progress away; they are now matched
+  by the download's own identity and the server's own fingerprint for the file.
+  If the file really did change underneath, that is detected and the download
+  restarts cleanly instead of stitching two versions together.
+- **Select many at once.** Downloads now have a checkbox. Click to pick,
+  shift-click for a run of them, Ctrl/Cmd+A for everything in view, and the bar
+  along the top will pause, resume, retry or delete the lot. Delete works
+  whatever state they are in — downloading, queued, paused, finished, failed,
+  mixed — and the confirmation tells you what you picked before it does
+  anything. Deleting the files from disk as well is an option, off by default.
+  Escape clears the selection; Delete removes it.
+- **Thirty at once, up from three.** The queue ceiling is now 30 and that is
+  also the new default; existing installs on the old 3 or 10 are moved up once.
+  Connection pooling was widened to match, so thirty really is thirty rather
+  than thirty taking turns on a handful of sockets.
+- **Fewer phantom downloads.** Downloads that appeared on their own, or twice,
+  were traced to the browser extension. A long download held its reply open
+  until it finished, which outlives the browser's service worker; when the
+  worker was stopped and restarted the reply looked like a failure, and the
+  fallback queued the same link a second time. The extension's own fallback
+  download was then caught by its own take-over listener, which cancelled it,
+  handed it back, and started again. Both loops are closed, repeated requests
+  return the original answer instead of starting fresh work, and the limit on
+  how many downloads the extension will seize at once stays where it was, on
+  purpose: it is what stops a page full of links from running away.
+- **Steadier finishes.** A finished file whose rename was blocked — antivirus
+  reading it, a sync client holding it — now retries for a couple of seconds
+  instead of failing outright, and moves across drives when it has to. The
+  progress sidecar is written atomically, so a crash mid-write can no longer
+  leave a note that disagrees with the file. Thirty downloads finishing at once
+  produce one notification rather than thirty.
+- **Security.** Everything the browser extension sends is now validated at the
+  door rather than trusted: the file name a download is saved under is taken
+  apart and rebuilt from the download folder, request bodies are capped,
+  requests are rate-limited, one request can queue at most 30 links, and
+  cross-origin replies no longer fall back to a wildcard. Download identifiers
+  are now random rather than sequential, and more session headers are stripped
+  before anything is written to disk.
+
 ## 1.3.3
 
 - **Torrents find far more peers.** Every torrent is now announced to 14

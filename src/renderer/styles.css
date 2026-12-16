@@ -140,6 +140,11 @@ button { cursor: pointer; background: none; border: none; }
 .btn.ghost { background: none; border-color: transparent; color: var(--text-dim); }
 .btn.ghost:hover { background: var(--line-soft); color: var(--text); }
 .btn.sm { padding: 5px 9px; font-size: 12px; border-radius: 7px; }
+.btn.danger {
+  background: var(--bad); border-color: transparent;
+  color: #2A0B0B; font-weight: 650;
+}
+.btn.danger:hover { background: var(--bad); border-color: transparent; filter: brightness(1.07); }
 
 .search {
   margin-left: auto; display: flex; align-items: center; gap: 7px;
@@ -149,9 +154,31 @@ button { cursor: pointer; background: none; border: none; }
 .search input { background: none; border: none; outline: none; width: 100%; font-size: 13px; }
 .search input::placeholder { color: var(--text-dim); }
 
+/* A second bar under the topbar rather than a replacement for it: the search
+   box and the filters are how people narrow a selection down, so taking them
+   away the moment one row is ticked would be taking away the tool. */
+.selbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--line-soft);
+  background: color-mix(in srgb, var(--ember-2) 9%, var(--bg-raised));
+  box-shadow: inset 2px 0 0 var(--ember-2);
+  animation: drop .14s ease;
+}
+.selbar[hidden] { display: none; }
+@keyframes drop { from { opacity: 0; transform: translateY(-5px) } }
+.selbar .n {
+  font-size: 12.5px; font-weight: 620; font-variant-numeric: tabular-nums;
+  padding-right: 3px;
+}
+.selbar .spacer { flex: 1 1 auto; }
+.selbar .btn.ghost { color: var(--text-dim); }
+.selbar .btn.ghost:hover { background: color-mix(in srgb, var(--text) 10%, transparent); color: var(--text); }
+
 /* ---------------------------------------------------------------- list */
 
 .list { flex: 1; overflow-y: auto; padding: 10px 14px 24px; min-height: 0; }
+.list:focus { outline: none; }
 
 .empty {
   height: 100%; display: flex; flex-direction: column;
@@ -182,7 +209,35 @@ button { cursor: pointer; background: none; border: none; }
   background: var(--bg-sunken); display: grid; place-items: center;
   font-size: 19px; flex: none; position: relative;
 }
-.thumb img { width: 100%; height: 100%; object-fit: cover; }
+.thumb img { width: 100%; height: 100%; object-fit: cover; grid-area: 1 / 1; }
+.thumb .glyph { grid-area: 1 / 1; line-height: 1; }
+
+/* ------------------------------------------------- picking several at once */
+
+/* The checkbox sits on the corner of the thumbnail rather than in a column of
+   its own: a gutter wide enough to hold it would push every title sideways for
+   the whole time nobody is selecting anything. It stays out of the way until
+   the row is hovered, the row is picked, or selecting has started. */
+.pick {
+  position: absolute; left: 3px; top: 3px; z-index: 2;
+  width: 20px; height: 20px; border-radius: 6px;
+  display: grid; place-items: center; cursor: pointer;
+  background: color-mix(in srgb, var(--bg-sunken) 86%, transparent);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(2px);
+  opacity: 0; transition: opacity .12s, border-color .12s;
+}
+.pick input {
+  width: 13px; height: 13px; margin: 0; flex: none;
+  accent-color: var(--ember-2); cursor: pointer;
+}
+.item:hover .pick,
+.item.sel .pick,
+.list.selecting .pick { opacity: 1; }
+.item.sel .pick { border-color: var(--ember-2); background: var(--bg-sunken); }
+
+/* Once a selection exists, the whole row is a target, so it should say so. */
+.list.selecting .item { cursor: pointer; }
 
 .body { min-width: 0; }
 .title {
@@ -205,7 +260,13 @@ button { cursor: pointer; background: none; border: none; }
   background: var(--bg-sunken); margin-top: 9px; overflow: hidden;
   display: flex; gap: 1px;
 }
-.seg { position: relative; height: 100%; background: #212935; overflow: hidden; }
+.seg {
+  position: relative; height: 100%; overflow: hidden;
+  /* A shade off the track it sits in, so the blocks read as separate
+     connections in either theme. It was a fixed dark value, which left
+     the light theme with black bars. */
+  background: color-mix(in srgb, var(--text-dim) 22%, var(--bg-sunken));
+}
 .seg > i {
   position: absolute; inset: 0 auto 0 0; display: block;
   background: linear-gradient(90deg, var(--ember-3), var(--ember-1));
@@ -214,7 +275,7 @@ button { cursor: pointer; background: none; border: none; }
 }
 .item.done .seg > i { background: var(--ok); }
 .item.error .seg > i { background: var(--bad); }
-.item.paused .seg > i { background: #5a6779; }
+.item.paused .seg > i { background: color-mix(in srgb, var(--text-dim) 70%, transparent); }
 
 .meta {
   display: flex; align-items: center; gap: 9px; margin-top: 7px;

@@ -68,6 +68,13 @@ class HttpDownload extends EventEmitter {
     // speed but serve short ones at full speed, so each worker walks its range
     // in chunks of this size over the same kept-alive socket.
     this.chunkSize = Number.isFinite(spec.chunkSize) && spec.chunkSize >= 256 * 1024 ? Math.floor(spec.chunkSize) : 0;
+    // What a resume matches on. A signed media URL is different every time the
+    // page is read, so matching on the URL alone threw away a half-finished
+    // download on every resume. The key is stable for the life of the task;
+    // the size and the server's own validator are what actually vouch for the
+    // bytes already on disk.
+    this.resumeKey = spec.resumeKey || spec.url;
+    this.validator = spec.validator || null;
     // Set once any ranged request comes back 206. After that a refusal is the
     // server limiting connections, not a server that cannot do ranges.
     this._rangeProven = false;
@@ -118,18 +125,31 @@ class HttpDownload extends EventEmitter {
 
   start() {
     if (this.state === 'running') return this._promise;
-    this._stopReason = null;
     this.state = 'running';
     this._promise = new Promise((resolve, reject) => {
       this._resolve = resolve;
       this._reject = reject;
     });
+    // A stop asked for before this was ever started still counts. Clearing it
+    // here would have thrown away a pause the user pressed while the probe
+    // ahead of this was still in flight.
+    if (this._stopReason === 'paused') {
+      this.state = 'paused';
+      this._resolve({ paused: true });
+      return this._promise;
+    }
+    if (this._stopReason === 'cancelled') {
+      this.state = 'cancelled';
+      this._cleanupPart().finally(() => this._resolve({ cancelled: true }));
+      return this._promise;
+    }
+    this._stopReason = null;
     this._run().catch((err) => this._fail(err));
     return this._promise;
   }
 
   pause() {
-    if (this.state !== 'running') return;
+    if (this.state !== 'running' && this.state !== 'idle') return;
     this._stopReason = 'paused';
     this.state = 'paused';
     this._abortAll();
@@ -169,9 +189,16 @@ class HttpDownload extends EventEmitter {
       // The server refused to serve byte ranges. Splitting the file was only
       // ever an optimisation, so start again as a single stream, which is the
       // one thing it will give us.
-      if (this._stopReason === 'restart-single') {
-        this.emit('warning',
-          'This server will not serve the file in pieces, so Fletch is fetching it in one stream.');
+      //
+      // `restart-fresh` is the same manoeuvre for a different reason: the
+      // server answered a resume with the whole file from byte zero. It will
+      // not let us carry on from where we stopped, and the alternative — the
+      // eight retries this used to do before failing — ended with a download
+      // that said it was broken when it was only unresumable.
+      if (this._stopReason === 'restart-single' || this._stopReason === 'restart-fresh') {
+        this.emit('warning', this._stopReason === 'restart-fresh'
+          ? 'This server will not resume a part-finished download, so Fletch is fetching it again from the start.'
+          : 'This server will not serve the file in pieces, so Fletch is fetching it in one stream.');
         this._stopReason = null;
         this._needsSingleStream = false;
         this.acceptRanges = false;
@@ -501,8 +528,18 @@ class HttpDownload extends EventEmitter {
           const code = res.statusCode || 0;
           const wantsRange = Boolean(headers.Range);
           if (wantsRange && code === 200 && seg.pos > 0) {
+            res.resume();
             res.destroy();
-            return finish(new Error('Server ignored the byte range on resume'));
+            // Answering a Range with the whole file is the server saying it
+            // cannot resume. Writing that body at this offset would duplicate
+            // everything already on disk, so the only honest move is to start
+            // the file again — once, not eight times.
+            if (!this._stopReason) {
+              this._stopReason = 'restart-fresh';
+              this._abortAll();
+            }
+            seg.state = 'pending';
+            return finish();
           }
           // Some hosts advertise Accept-Ranges and then refuse an actual
           // ranged request, often because the link is tied to one IP or a
@@ -667,10 +704,28 @@ class HttpDownload extends EventEmitter {
     try {
       const raw = JSON.parse(await fsp.readFile(this.metaPath, 'utf8'));
       const stat = await fsp.stat(this.partPath);
-      // Only trust the sidecar if the server still reports the same file.
-      if (raw.url !== this.url || raw.size !== this.size) return false;
+
+      // Three things have to agree before a byte of the old file is trusted.
+      //
+      // The key says this is the same job: for an ordinary link that is the
+      // URL, and for media handed over by an extractor it is the task, whose
+      // signed address changes on every attempt while the file does not. The
+      // size says the file is the same length as before. The validator — an
+      // ETag or Last-Modified, when the server gave one — says the server
+      // itself still considers it the same file. A mismatch in any of them
+      // means starting over, which is slow; trusting a mismatch means a
+      // silently corrupt file, which is worse.
+      const sameJob = raw.key
+        ? raw.key === this.resumeKey
+        : raw.url === this.url;          // a sidecar written before keys existed
+      if (!sameJob) return false;
+      if (raw.size !== this.size) return false;
+      if (this.validator && raw.validator && raw.validator !== this.validator) return false;
       if (this.size && stat.size !== this.size) return false;
       if (!Array.isArray(raw.segments) || !raw.segments.length) return false;
+      // A checkpoint that claims more than the file can hold is a lie, most
+      // likely from a sidecar that outlived its part file.
+      if (this.size && raw.segments.some((s) => s.pos > this.size || s.pos < s.start)) return false;
 
       this.segments = raw.segments.map((s, i) => ({
         id: i,
@@ -699,7 +754,9 @@ class HttpDownload extends EventEmitter {
     if (!force && now - this._flushAt < 1000) return;
     this._flushAt = now;
     const payload = {
+      key: this.resumeKey,
       url: this.url,
+      validator: this.validator || '',
       size: this.size,
       acceptRanges: this.acceptRanges,
       updated: now,
@@ -711,13 +768,56 @@ class HttpDownload extends EventEmitter {
         pos: typeof s.disk === 'number' ? Math.min(s.pos, s.disk) : s.pos,
       })),
     };
-    try { await fsp.writeFile(this.metaPath, JSON.stringify(payload)); }
-    catch { /* a lost checkpoint only costs us a restart */ }
+    // Through a temp file and a rename, as the settings store does. A
+    // checkpoint half-written when the power goes is worse than no checkpoint
+    // at all: it parses, it looks authoritative, and it points a resume at
+    // bytes that were never there.
+    const tmp = `${this.metaPath}.tmp`;
+    try {
+      await fsp.writeFile(tmp, JSON.stringify(payload));
+      await fsp.rename(tmp, this.metaPath);
+    } catch {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+      /* a lost checkpoint only costs us a restart */
+    }
   }
 
   async _cleanupPart() {
     await fsp.rm(this.partPath, { force: true }).catch(() => {});
     await fsp.rm(this.metaPath, { force: true }).catch(() => {});
+    await fsp.rm(`${this.metaPath}.tmp`, { force: true }).catch(() => {});
+  }
+
+  /**
+   * Put the finished file where it belongs.
+   *
+   * On Windows the rename can fail for a second or two after the last write:
+   * a virus scanner, Explorer's thumbnailer or a search indexer opens the
+   * file the moment it stops growing, and holds it. Failing the whole
+   * download over that — with every byte already fetched — is the sort of
+   * thing people reasonably call broken, so it is retried for a few seconds
+   * and only then given up on.
+   */
+  async _renameIntoPlace() {
+    const delays = [0, 120, 250, 500, 1000, 2000];
+    let last = null;
+    for (const wait of delays) {
+      if (wait) await sleep(wait);
+      try {
+        await fsp.rename(this.partPath, this.filePath);
+        return;
+      } catch (err) {
+        last = err;
+        if (!/EPERM|EACCES|EBUSY|EXDEV/i.test(String(err.code || ''))) break;
+        // A part file on another volume cannot be renamed at all; copy it.
+        if (err.code === 'EXDEV') {
+          await fsp.copyFile(this.partPath, this.filePath);
+          await fsp.rm(this.partPath, { force: true }).catch(() => {});
+          return;
+        }
+      }
+    }
+    throw last || new Error('Could not move the finished file into place.');
   }
 
   async _finalize() {
@@ -733,8 +833,9 @@ class HttpDownload extends EventEmitter {
     }
 
     await fsp.rm(this.metaPath, { force: true }).catch(() => {});
+    await fsp.rm(`${this.metaPath}.tmp`, { force: true }).catch(() => {});
     await fsp.rm(this.filePath, { force: true }).catch(() => {});
-    await fsp.rename(this.partPath, this.filePath);
+    await this._renameIntoPlace();
 
     this.state = 'done';
     this.speed = 0;

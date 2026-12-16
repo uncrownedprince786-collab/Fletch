@@ -23,12 +23,49 @@ const { markDownload } = require('./motw');
 
 const TERMINAL = new Set(['done', 'error', 'cancelled']);
 
+// The most downloads that may run at once, whatever the setting says. Thirty
+// is the ceiling the UI offers; past it the sockets, the disk heads and the
+// progress pulse all cost more than the extra parallelism wins back.
+const MAX_CONCURRENT_CEILING = 30;
+const DEFAULT_CONCURRENT = 30;
+
+// How many links may be inspected at once. Analysis is cheap, but each one may
+// start a yt-dlp process, so this is the brake that keeps thirty queued links
+// from spawning thirty interpreters at the same moment.
+const MAX_ANALYSING = 6;
+
+/**
+ * How two links are judged to be the same download.
+ *
+ * The fragment is the browser's business and never reaches the server, so
+ * `file.zip#part2` and `file.zip` are one file. A magnet is identified by its
+ * info hash alone: the display name and the tracker list it carries vary from
+ * one site to the next while the content does not. Everything else is
+ * compared as written — a query string usually is part of the address.
+ */
+function dedupeKey(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const magnet = /xt=urn:btih:([a-z0-9]+)/i.exec(raw);
+  if (magnet) return `btih:${magnet[1].toLowerCase()}`;
+  try {
+    const u = new URL(raw);
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return raw;
+  }
+}
+
 /** Headers minus anything that carries a live session. */
 function stripSession(headers) {
   if (!headers) return headers;
   const out = {};
   for (const [k, v] of Object.entries(headers)) {
-    if (/^(cookie|authorization|x-csrf-token)$/i.test(k)) continue;
+    // Everything here is a credential of some kind. A Cookie or a bearer token
+    // belongs in memory for the life of one download and has no business
+    // sitting in a plain JSON file that outlives it.
+    if (/^(cookie|set-cookie|authorization|proxy-authorization|x-csrf-token|x-api-key|x-auth-token)$/i.test(k)) continue;
     out[k] = v;
   }
   return out;
@@ -53,7 +90,12 @@ class DownloadManager extends EventEmitter {
     this.tmpDir = opts.tmpDir || path.join(os.tmpdir(), 'fletch-work');
 
     this.tasks = new Map();
-    this._live = new Map();   // task id -> active downloader
+    this._live = new Map();   // task id -> { dl, run } for the run that owns it
+    // Bumped for every attempt at a task. A run that finishes after its task
+    // has already been started again must not tidy up the newer run's state —
+    // that is how a resumed download ends up with nothing listening to its
+    // pause button.
+    this._runSeq = 0;
     // Live session cookies, kept in memory only. These are as sensitive as a
     // password and have no business sitting in a plain JSON file, so they are
     // never persisted; after a restart the browser supplies them again.
@@ -77,7 +119,11 @@ class DownloadManager extends EventEmitter {
 
   // ---- settings ------------------------------------------------------------
 
-  get maxConcurrent() { return Math.max(1, this.settings.get('maxConcurrent', 10)); }
+  get maxConcurrent() {
+    const want = Number(this.settings.get('maxConcurrent', DEFAULT_CONCURRENT)) || DEFAULT_CONCURRENT;
+    return Math.max(1, Math.min(MAX_CONCURRENT_CEILING, want));
+  }
+
   get connections() { return Math.max(1, Math.min(32, this.settings.get('connections', 16))); }
   get downloadDir() {
     return this.settings.get('downloadDir') || path.join(os.homedir(), 'Downloads', 'Fletch');
@@ -149,7 +195,11 @@ class DownloadManager extends EventEmitter {
         task.state = task.state === 'queued' ? 'queued' : 'paused';
         task.speed = 0;
         task.connections = 0;
+        task.stage = '';
       }
+      // These describe a request made to a run that no longer exists.
+      task.pauseRequested = false;
+      task.forceStart = false;
       this.tasks.set(task.id, task);
     }
   }
@@ -193,11 +243,19 @@ class DownloadManager extends EventEmitter {
     let speed = 0;
     let active = 0;
     let queued = 0;
+    let paused = 0;
     for (const t of this.tasks.values()) {
       if (t.state === 'running') { speed += t.speed || 0; active++; }
       else if (t.state === 'queued' || t.state === 'analyzing') queued++;
+      else if (t.state === 'paused') paused++;
     }
-    return { speed, active, queued, total: this.tasks.size, limitKbps: Number(this.settings.get('speedLimitKbps', 0)) || 0 };
+    return {
+      speed, active, queued, paused,
+      total: this.tasks.size,
+      maxConcurrent: this.maxConcurrent,
+      allPaused: this.settings.get('paused', false) === true,
+      limitKbps: Number(this.settings.get('speedLimitKbps', 0)) || 0,
+    };
   }
 
   /**
@@ -248,8 +306,14 @@ class DownloadManager extends EventEmitter {
     }
 
     if (!opts.allowDuplicate) {
+      // Same link, already in hand. A fragment never changes what is fetched,
+      // and the browser add-on, the clipboard watcher and a second launch can
+      // all offer the same address within a second of each other — which is
+      // how a list fills up with copies of one file.
+      const key = dedupeKey(url);
       const existing = [...this.tasks.values()].find(
-        (t) => (t.sourceUrl === url || t.url === url) && !TERMINAL.has(t.state)
+        (t) => !TERMINAL.has(t.state)
+          && (dedupeKey(t.sourceUrl) === key || dedupeKey(t.url) === key)
       );
       if (existing) return existing;
     }
@@ -323,13 +387,23 @@ class DownloadManager extends EventEmitter {
   }
 
   async _analyse(task, opts) {
-    // A couple at a time: analysis is cheap but yt-dlp startup is not.
-    while (this._analysing >= 3) await new Promise((r) => setTimeout(r, 120));
+    // A handful at a time: analysis is cheap but yt-dlp startup is not.
+    while (this._analysing >= MAX_ANALYSING) {
+      await new Promise((r) => setTimeout(r, 120));
+      // Paused or thrown away while it waited its turn; nothing to inspect.
+      if (!this.tasks.has(task.id) || TERMINAL.has(task.state)) return;
+    }
+    if (task.pauseRequested) {
+      task.state = 'paused';
+      task.stage = '';
+      this._touch(task);
+      return;
+    }
     this._analysing++;
     try {
       if (isTorrentSource(task.sourceUrl)) {
         this._setupTorrent(task);
-        task.state = 'queued';
+        task.state = task.pauseRequested ? 'paused' : 'queued';
         task.stage = '';
         this._touch(task);
         this._persist();
@@ -375,7 +449,9 @@ class DownloadManager extends EventEmitter {
         this._setupUnprobedFile(task);
       }
 
-      task.state = 'queued';
+      // A pause that arrived while the link was being inspected is honoured
+      // here rather than being lost: the task is ready to run, and waits.
+      task.state = task.pauseRequested ? 'paused' : 'queued';
       task.stage = '';
       this._touch(task);
       this._persist();
@@ -392,6 +468,9 @@ class DownloadManager extends EventEmitter {
     task.title = task.title || info.filename;
     task.size = info.size;
     task.acceptRanges = info.acceptRanges;
+    // Kept so a resume can ask the server whether this is still the same file
+    // before it trusts a single byte of what is already on disk.
+    task.validator = info.etag || info.lastModified || '';
     if (info.cookies) task.headers = { ...task.headers, Cookie: info.cookies };
     this._assignPath(task, info.filename);
   }
@@ -693,13 +772,26 @@ class DownloadManager extends EventEmitter {
 
   // ---- queue ---------------------------------------------------------------
 
+  /**
+   * Start whatever the limit has room for.
+   *
+   * "Pause all" is a setting rather than a state on each task, so it used to
+   * sit in front of this gate and swallow every later start — including the
+   * one the user made by hand on a single download, which then waited in the
+   * queue forever with no way to explain itself. A task the user has
+   * deliberately resumed carries `forceStart` and goes past that gate.
+   */
   _drain() {
-    if (this.settings.get('paused', false)) return;
+    const allPaused = this.settings.get('paused', false) === true;
     let running = [...this.tasks.values()].filter((t) => t.state === 'running').length;
     if (running >= this.maxConcurrent) return;
 
     const queued = [...this.tasks.values()]
-      .filter((t) => t.state === 'queued' && t.autoStart !== false)
+      .filter((t) => t.state === 'queued'
+        && t.autoStart !== false
+        && !t.pauseRequested
+        && !this._live.has(t.id)
+        && (!allPaused || t.forceStart))
       .sort((a, b) => a.createdAt - b.createdAt);
 
     for (const task of queued) {
@@ -710,23 +802,58 @@ class DownloadManager extends EventEmitter {
   }
 
   _start(task) {
+    // One run per task. Without this, a resume that lands while the previous
+    // run is still unwinding gives a task two downloaders writing the same
+    // file, and only one of them reachable from the pause button.
+    if (this._live.has(task.id)) return;
+    if (task.pauseRequested) {
+      task.state = 'paused';
+      task.speed = 0;
+      task.connections = 0;
+      this._touch(task);
+      return;
+    }
+
+    const run = ++this._runSeq;
+    task.runId = run;
+    task.forceStart = false;
     task.state = 'running';
     task.error = '';
     task.startedAt = task.startedAt || Date.now();
     this._touch(task);
+    // Claimed before the first await, so a second _drain in the same tick
+    // cannot start the same task twice.
+    this._live.set(task.id, { run, dl: null });
 
     this._run(task)
       .then((res) => {
+        // Overtaken: the task was restarted while this run was finishing, and
+        // the newer run owns its state now.
+        if (task.runId !== run) return;
         if (res && res.cancelled) return;
-        if (res && res.paused) { task.state = 'paused'; task.speed = 0; task.connections = 0; this._touch(task); return; }
+        if (res && res.paused) {
+          task.state = 'paused';
+          task.speed = 0;
+          task.connections = 0;
+          task.stage = '';
+          this._touch(task);
+          return;
+        }
         this._complete(task);
       })
-      .catch((err) => this._fail(task, err))
+      .catch((err) => { if (task.runId === run) this._fail(task, err); })
       .finally(() => {
-        this._live.delete(task.id);
+        const held = this._live.get(task.id);
+        if (held && held.run === run) this._live.delete(task.id);
         this._persist();
         this._drain();
       });
+  }
+
+  /** The downloader currently driving a task, if this run still owns it. */
+  _liveOf(id) {
+    const held = this._live.get(id);
+    return held ? held.dl : null;
   }
 
   async _run(task) {
@@ -760,18 +887,30 @@ class DownloadManager extends EventEmitter {
     });
     dl.on('stage', (s) => { task.stage = s; this._touch(task); });
     dl.on('warning', (w) => { task.warning = w; this._touch(task); });
-    this._live.set(task.id, dl);
+
+    const held = this._live.get(task.id);
+    if (held && held.run === task.runId) held.dl = dl;
+    // A pause that arrived between runs — while a probe was in flight, or
+    // between the two tracks of a merge — is applied the moment there is
+    // something to apply it to, rather than being quietly dropped.
+    if (task.pauseRequested) { try { dl.pause(); } catch { /* not started yet */ } }
   }
 
   async _runHttp(task, url, filePath, headers, offset = 0, opts = {}) {
     let size = opts.size !== undefined ? opts.size : task.size;
     let acceptRanges = opts.acceptRanges !== undefined ? opts.acceptRanges : task.acceptRanges;
+    let validator = null;
     if (size == null || acceptRanges === undefined) {
       const info = await probe(url, { headers }).catch(() => null);
       // The server's answer beats an extractor's estimate: laying the file out
       // at a guessed size would truncate it or pad it with zeros.
-      if (info) { size = info.size || size; acceptRanges = info.acceptRanges; }
+      if (info) {
+        size = info.size || size;
+        acceptRanges = info.acceptRanges;
+        validator = info.etag || info.lastModified || null;
+      }
     }
+    if (task.pauseRequested) return { paused: true };
     // A host that turns Node away is retried on Chromium's network stack by
     // the request layer itself, with byte ranges and every worker intact, so
     // there is no single-stream fallback to make here.
@@ -782,6 +921,14 @@ class DownloadManager extends EventEmitter {
       chunkSize: opts.chunkSize !== undefined ? opts.chunkSize : (task.chunkSize || 0),
       limiter: this.limiter,
       stallMs: Math.max(5, Number(this.settings.get('stallSeconds', 90)) || 90) * 1000,
+      // What a resume matches itself against. A media URL handed over by an
+      // extractor is signed and short-lived, so the next attempt at the same
+      // file arrives under a different address — matching on the URL threw
+      // away a half-finished download every single time. The task and the
+      // role within it do not change, and the size and validator still have
+      // to agree before a byte of the old file is trusted.
+      resumeKey: opts.resumeKey || `${task.id}:${opts.role || 'main'}`,
+      validator: validator || task.validator || null,
     });
     this._wire(task, dl, offset);
     dl.on('upgraded', (u) => {
@@ -802,6 +949,11 @@ class DownloadManager extends EventEmitter {
     this._wire(task, dl, opts.offset || 0);
     const res = await dl.start();
     if (res && (res.cancelled || res.paused)) return res;
+
+    // Repacking can take a while, and nothing is holding a downloader during
+    // it, so a pause asked for as the last segment landed is honoured here
+    // rather than after a minute of ffmpeg.
+    if (task.pauseRequested) return { paused: true };
 
     if (remux && this.settings.get('remuxHls', true)) {
       const ffmpeg = await this.binaries.resolve('ffmpeg');
@@ -952,6 +1104,9 @@ class DownloadManager extends EventEmitter {
     let offset = task.parts.slice(0, task.partIndex).reduce((a, p) => a + (p.actualSize || 0), 0);
 
     for (let i = task.partIndex; i < task.parts.length; i++) {
+      // Between tracks nothing is holding a downloader, so this is where a
+      // pause asked for during the hand-over actually takes effect.
+      if (task.pauseRequested) return { paused: true };
       const part = task.parts[i];
       task.partIndex = i;
       part.filePath = part.filePath || path.join(tmpDir, `${stamp}.${part.role}.${part.ext || 'bin'}`);
@@ -961,7 +1116,12 @@ class DownloadManager extends EventEmitter {
       const res = part.engine === 'hls'
         ? await this._runHls(task, part.url, part.filePath, false, { headers: part.headers, offset })
         : await this._runHttp(task, part.url, part.filePath, part.headers, offset,
-          { size: part.size ?? null, acceptRanges: undefined, chunkSize: part.chunkSize || 0 });
+          {
+            size: part.size ?? null,
+            acceptRanges: undefined,
+            chunkSize: part.chunkSize || 0,
+            role: part.role,
+          });
 
       if (res && (res.cancelled || res.paused)) return res;
       part.done = true;
@@ -1008,6 +1168,10 @@ class DownloadManager extends EventEmitter {
     task.stage = '';
     task.segments = [];
     task.autoRetries = 0;
+    // It finished before the pause could land. Leaving the request set would
+    // have the next retry stop itself before it started.
+    task.pauseRequested = false;
+    task.forceStart = false;
     task.finishedAt = Date.now();
     if (task.size) task.downloaded = task.size;
     // Mark it as from the internet, as a browser would, before anyone — the
@@ -1032,15 +1196,21 @@ class DownloadManager extends EventEmitter {
 
   addBrowserDownload(payload) {
     const url = String(payload.url || '').trim();
-    const filename = payload.filename || url.split('/').pop().split('?')[0] || 'download';
+    // Everything here arrives over the local HTTP bridge, so none of it is
+    // trusted shape. A path in particular is never taken as given: the file
+    // gets marked, and may later be deleted, so a caller that could name any
+    // path on the disk would be naming a file to write to and remove.
+    const raw = payload.filename || filenameFromUrl(url) || 'download';
+    const filename = sanitizeFilename(path.basename(String(raw)));
+    const folder = this.downloadDir;
     const task = {
       id: newId(),
       sourceUrl: url,
       url,
       title: filename,
       filename,
-      filePath: payload.filePath || path.join(this.downloadDir, filename),
-      folder: this.downloadDir,
+      filePath: path.join(folder, filename),
+      folder,
       category: 'other',
       kind: 'file',
       engine: 'browser',
@@ -1192,6 +1362,8 @@ class DownloadManager extends EventEmitter {
     task.speed = 0;
     task.connections = 0;
     task.stage = '';
+    task.pauseRequested = false;
+    task.forceStart = false;
     this._touch(task);
     this._persist();
     this.emit('failed', task);
@@ -1232,21 +1404,70 @@ class DownloadManager extends EventEmitter {
 
   // ---- controls ------------------------------------------------------------
 
+  /**
+   * Pause one download, whatever it happens to be doing.
+   *
+   * A task is not always holding a downloader: it may be waiting on a probe,
+   * between the two tracks of a merge, or inside ffmpeg. Those gaps used to
+   * swallow the request entirely — the button did nothing, the row stayed on
+   * "Downloading", and the only way out was to let it finish. The intent is
+   * recorded on the task instead, and acted on at the next point where
+   * stopping is safe.
+   */
   pause(id) {
     const task = this.tasks.get(id);
-    if (!task) return;
-    const live = this._live.get(id);
-    if (live) live.pause();
-    else if (task.state === 'queued') { task.state = 'paused'; this._touch(task); this._persist(); }
+    if (!task || TERMINAL.has(task.state)) return;
+    task.pauseRequested = true;
+    task.forceStart = false;
+
+    const dl = this._liveOf(id);
+    if (dl) {
+      try { dl.pause(); } catch { /* already finishing */ }
+      this._touch(task);
+      return;
+    }
+
+    if (this._live.has(id)) {
+      // A run owns it but has no downloader at this instant. It will see the
+      // request at its next checkpoint.
+      task.stage = 'Pausing…';
+      this._touch(task);
+      return;
+    }
+
+    task.state = 'paused';
+    task.speed = 0;
+    task.connections = 0;
+    task.stage = '';
+    this._touch(task);
+    this._persist();
   }
 
+  /**
+   * Resume one download.
+   *
+   * `forceStart` is what makes this work while "Pause all" is on: the queue
+   * gate would otherwise refuse every start and leave the row sitting at
+   * Queued with no explanation.
+   */
   resume(id) {
     const task = this.tasks.get(id);
-    if (!task || task.state === 'running') return;
+    if (!task) return;
+    task.pauseRequested = false;
+    // Already going, with something driving it: nothing to do.
+    if (task.state === 'running' && this._live.has(id)) return;
+    // Nothing of a cancelled or failed attempt is worth resuming into; those
+    // start again from whatever is still on disk, which is what retry does.
+    if (task.state === 'cancelled' || task.state === 'error') return this.retry(id);
+    if (task.state === 'done') return;
+
     task.state = 'queued';
     task.error = '';
+    task.stage = '';
     task.autoStart = true;
+    task.forceStart = true;
     this._touch(task);
+    this._persist();
     this._drain();
   }
 
@@ -1260,21 +1481,30 @@ class DownloadManager extends EventEmitter {
     task.autoRetries = 0;
     task.connectionsOverride = 0;
     task.warning = '';
+    task.stage = '';
+    task.pauseRequested = false;
     for (const p of task.parts || []) p.done = false;
     task.state = 'queued';
     task.autoStart = true;
+    task.forceStart = true;
     this._touch(task);
+    this._persist();
     this._drain();
   }
 
   cancel(id) {
     const task = this.tasks.get(id);
     if (!task) return;
-    const live = this._live.get(id);
+    const dl = this._liveOf(id);
     task.state = 'cancelled';
     task.speed = 0;
     task.connections = 0;
-    if (live) live.cancel();
+    task.stage = '';
+    task.pauseRequested = false;
+    // Whatever that run reports back, it no longer speaks for this task.
+    task.runId = ++this._runSeq;
+    this._live.delete(id);
+    if (dl) { try { dl.cancel(); } catch { /* already finishing */ } }
     this._touch(task);
     this._persist();
   }
@@ -1282,8 +1512,10 @@ class DownloadManager extends EventEmitter {
   async remove(id, alsoDeleteFile = false) {
     const task = this.tasks.get(id);
     if (!task) return;
-    const live = this._live.get(id);
-    if (live) live.cancel();
+    const dl = this._liveOf(id);
+    task.runId = ++this._runSeq;
+    this._live.delete(id);
+    if (dl) { try { dl.cancel(); } catch { /* already finishing */ } }
     this.tasks.delete(id);
     this._cookies.delete(id);
 
@@ -1307,23 +1539,108 @@ class DownloadManager extends EventEmitter {
 
   pauseAll() {
     this.settings.set('paused', true);
-    for (const t of this.tasks.values()) {
-      if (t.state === 'running' || t.state === 'queued') this.pause(t.id);
+    for (const t of [...this.tasks.values()]) {
+      if (t.state === 'running' || t.state === 'queued' || t.state === 'analyzing') this.pause(t.id);
     }
   }
 
   resumeAll() {
     this.settings.set('paused', false);
     for (const t of this.tasks.values()) {
-      if (t.state === 'paused') { t.state = 'queued'; t.autoStart = true; }
+      t.pauseRequested = false;
+      if (t.state === 'paused') {
+        t.state = 'queued';
+        t.autoStart = true;
+        t.stage = '';
+      }
     }
     this._touch();
+    this._persist();
     this._drain();
+  }
+
+  // ---- bulk controls -------------------------------------------------------
+  // The UI lets people pick a run of downloads and act on all of them at once.
+  // Each of these applies the single-item rule to every id it is given and
+  // reports how many it actually changed, so the window can say so.
+
+  pauseMany(ids = []) {
+    let count = 0;
+    for (const id of ids) {
+      const task = this.tasks.get(id);
+      if (!task || TERMINAL.has(task.state) || task.state === 'paused') continue;
+      this.pause(id);
+      count++;
+    }
+    return { count };
+  }
+
+  resumeMany(ids = []) {
+    let count = 0;
+    for (const id of ids) {
+      const task = this.tasks.get(id);
+      if (!task || task.state === 'done' || task.state === 'running') continue;
+      this.resume(id);
+      count++;
+    }
+    return { count };
+  }
+
+  retryMany(ids = []) {
+    let count = 0;
+    for (const id of ids) {
+      const task = this.tasks.get(id);
+      if (!task || task.state === 'running') continue;
+      this.retry(id);
+      count++;
+    }
+    return { count };
+  }
+
+  /**
+   * Take a set of downloads out of the list in one go, whatever state they are
+   * in: running, paused, queued, finished or failed. One that will not let go
+   * of its file — a virus scanner holding it open is the usual reason — is
+   * reported rather than silently left behind, and the rest still go.
+   */
+  async removeMany(ids = [], alsoDeleteFiles = false) {
+    const failed = [];
+    let removed = 0;
+    // Stop everything first, so the files are not being written to while they
+    // are being deleted, and the queue does not start the next one between
+    // removals only to have it removed a moment later.
+    for (const id of ids) {
+      const task = this.tasks.get(id);
+      if (!task) continue;
+      const dl = this._liveOf(id);
+      task.runId = ++this._runSeq;
+      this._live.delete(id);
+      if (dl) { try { dl.cancel(); } catch { /* already finishing */ } }
+    }
+
+    for (const id of ids) {
+      if (!this.tasks.has(id)) continue;
+      const title = this.tasks.get(id).title || id;
+      try {
+        await this.remove(id, alsoDeleteFiles);
+        removed++;
+      } catch (err) {
+        failed.push({ id, title, error: err && err.message ? err.message : String(err) });
+      }
+    }
+
+    this._touch();
+    this._persist();
+    this._drain();
+    return { removed, failed };
   }
 
   clearCompleted() {
     for (const t of [...this.tasks.values()]) {
-      if (t.state === 'done' || t.state === 'cancelled') this.tasks.delete(t.id);
+      if (t.state === 'done' || t.state === 'cancelled') {
+        this.tasks.delete(t.id);
+        this._cookies.delete(t.id);
+      }
     }
     this._touch();
     this._persist();

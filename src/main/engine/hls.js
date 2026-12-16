@@ -199,6 +199,30 @@ function parseMedia(text, baseUrl) {
   return { segments, initUri, initRange, duration, isLive };
 }
 
+/**
+ * A short, stable identity for the segment list we are about to fetch.
+ *
+ * Playlists do not stay put: a CDN token in the query string expires, a
+ * packager re-slices the stream, a live window slides on. Appending onto a
+ * part file that was built from a different list would splice two unrelated
+ * streams together and the result would not play, so the list is hashed and
+ * the hash has to match before a single byte is appended.
+ *
+ * Byte ranges count as part of the identity: a playlist that carves one file
+ * up with EXT-X-BYTERANGE names the same URL for every segment, and the
+ * ranges are the only thing telling two such playlists apart.
+ */
+function fingerprintOf(media) {
+  const h = crypto.createHash('sha1');
+  if (media.initUri) h.update(`init:${media.initUri}\n`);
+  for (const seg of media.segments) {
+    h.update(seg.url);
+    if (seg.range) h.update(`@${seg.range.offset}+${seg.range.length}`);
+    h.update('\n');
+  }
+  return h.digest('hex');
+}
+
 function ivFor(segment) {
   if (segment.key && segment.key.iv) {
     const hex = segment.key.iv.replace(/^0x/i, '');
@@ -224,6 +248,9 @@ class HlsDownload extends EventEmitter {
     this.url = spec.url;
     this.filePath = spec.filePath;
     this.partPath = spec.filePath + '.fletchpart';
+    // Where we got to last time. The queue throws this object away on a pause
+    // and builds a fresh one on resume, so disk is the only memory there is.
+    this.metaPath = spec.filePath + '.fletchpart.meta';
     this.headers = spec.headers || {};
     this.connections = Math.max(1, Math.min(24, spec.connections || 8));
     // Room to run ahead of the writer, grown with the pool so that a wide
@@ -242,6 +269,12 @@ class HlsDownload extends EventEmitter {
     this._stop = null;
     this._tick = null;
     this._keyCache = new Map();
+    // Resume bookkeeping: how much of the part file we inherited, how many
+    // segments were already in it, and when the sidecar was last written.
+    this._resumeBytes = 0;
+    this._completedBase = 0;
+    this._fingerprint = '';
+    this._metaSavedAt = 0;
   }
 
   get progress() { return this.total ? this.completed / this.total : 0; }
@@ -253,6 +286,81 @@ class HlsDownload extends EventEmitter {
 
   pause() { this._stop = 'paused'; this.state = 'paused'; }
   cancel() { this._stop = 'cancelled'; this.state = 'cancelled'; }
+
+  /**
+   * What `start()` resolves with when a stop landed before there was anything
+   * to stop. The queue hands this object out before it starts it, so a quick
+   * finger on Pause gets here with no playlist, no part file and no sink.
+   */
+  async _stopResult() {
+    if (this._stop === 'cancelled') {
+      await fsp.rm(this.partPath, { force: true }).catch(() => {});
+      await fsp.rm(this.metaPath, { force: true }).catch(() => {});
+      this.emit('cancelled');
+      return { cancelled: true };
+    }
+    this.emit('paused');
+    return { paused: true };
+  }
+
+  /**
+   * Read back where a previous run stopped, if that record can still be
+   * trusted. Returns null to mean "start again from the top", which is always
+   * safe and sometimes the only honest answer.
+   */
+  async _resumePoint(fingerprint) {
+    let meta;
+    try { meta = JSON.parse(await fsp.readFile(this.metaPath, 'utf8')); }
+    catch { return null; } // no note, or an unreadable one: begin again
+    if (!meta || meta.url !== this.url || meta.fingerprint !== fingerprint) return null;
+    if (meta.total !== this.total) return null;
+
+    const completed = Number(meta.completed);
+    const bytes = Number(meta.bytes);
+    if (!Number.isInteger(completed) || completed <= 0 || completed >= this.total) return null;
+    if (!Number.isInteger(bytes) || bytes <= 0) return null;
+
+    // The part file is the other half of the record. If its size has drifted
+    // from what was noted — a write that never reached the disk, a half-synced
+    // folder, anything at all — appending would produce a file that looks
+    // complete and does not play, which is worse than fetching it again.
+    const stat = await fsp.stat(this.partPath).catch(() => null);
+    if (!stat || stat.size !== bytes) return null;
+
+    return { completed, bytes };
+  }
+
+  /**
+   * Note where we are, so the next run can carry on. Throttled, because on a
+   * fast line a segment lands every few milliseconds and this is a disk write.
+   *
+   * A note is only left when the bytes it claims have genuinely reached the
+   * disk: fs.WriteStream.bytesWritten excludes anything still queued, so a
+   * note that outlives a crash describes the file that outlived it too.
+   */
+  async _saveMeta(sink, force = false) {
+    if (!this._fingerprint || this.completed <= 0) return;
+    const now = Date.now();
+    if (!force && now - this._metaSavedAt < 1000) return;
+
+    const onDisk = this._resumeBytes + (sink ? sink.bytesWritten : 0);
+    if (onDisk !== this.downloaded) {
+      // A segment is still in flight to the disk. Mid-run that is fine, the
+      // next tick will catch it; on the way out it means the note we are
+      // holding no longer matches, so it goes rather than misleading us.
+      if (force) await fsp.rm(this.metaPath, { force: true }).catch(() => {});
+      return;
+    }
+
+    this._metaSavedAt = now;
+    await fsp.writeFile(this.metaPath, JSON.stringify({
+      url: this.url,
+      bytes: this.downloaded,
+      completed: this.completed,
+      total: this.total,
+      fingerprint: this._fingerprint,
+    })).catch(() => { /* a missing note only costs a restart */ });
+  }
 
   async _key(segment) {
     if (!segment.key || !segment.key.uri) return null;
@@ -299,8 +407,11 @@ class HlsDownload extends EventEmitter {
   }
 
   async start() {
+    // `_stop` is deliberately not cleared here: a pause or cancel that arrived
+    // between construction and this call is a real instruction, and clearing
+    // it would quietly start a download the user has already stopped.
+    if (this._stop) return this._stopResult();
     this.state = 'running';
-    this._stop = null;
 
     const master = await fetchText(this.url, { headers: this.headers });
     let mediaUrl = master.finalUrl || this.url;
@@ -327,11 +438,34 @@ class HlsDownload extends EventEmitter {
     this.duration = media.duration;
 
     await fsp.mkdir(path.dirname(this.filePath), { recursive: true });
-    const sink = fs.createWriteStream(this.partPath);
+
+    this._fingerprint = fingerprintOf(media);
+    // A live playlist is a moving window, not a fixed list: the segments that
+    // were there last time may already have aged out of it. Resuming onto one
+    // would stitch together a gap, so a live capture always starts afresh.
+    const resume = media.isLive ? null : await this._resumePoint(this._fingerprint);
+
+    let segments = media.segments;
+    let sink;
+    if (resume) {
+      this._resumeBytes = resume.bytes;
+      this._completedBase = resume.completed;
+      this.downloaded = resume.bytes;
+      this.completed = resume.completed;
+      segments = media.segments.slice(resume.completed);
+      // Append rather than truncate, and leave the init section alone: it is
+      // already at the front of the file from the run that wrote it.
+      sink = fs.createWriteStream(this.partPath, { flags: 'a' });
+      this.emit('stage', `Resuming at segment ${resume.completed} of ${this.total}…`);
+    } else {
+      await fsp.rm(this.metaPath, { force: true }).catch(() => {});
+      sink = fs.createWriteStream(this.partPath);
+    }
+
     this._tick = setInterval(() => this._emit(), 500);
 
     try {
-      if (media.initUri) {
+      if (media.initUri && !resume) {
         let init = await fetchBuffer(media.initUri, {
           headers: this._rangeHeaders(media.initRange),
           maxBytes: 64 * 1024 * 1024,
@@ -342,7 +476,7 @@ class HlsDownload extends EventEmitter {
         sink.write(init);
         this.downloaded += init.length;
       }
-      await this._stream(media.segments, sink);
+      await this._stream(segments, sink);
     } finally {
       clearInterval(this._tick);
       this._tick = null;
@@ -351,15 +485,20 @@ class HlsDownload extends EventEmitter {
 
     if (this._stop === 'cancelled') {
       await fsp.rm(this.partPath, { force: true }).catch(() => {});
+      await fsp.rm(this.metaPath, { force: true }).catch(() => {});
       this.emit('cancelled');
       return { cancelled: true };
     }
     if (this._stop === 'paused') {
+      // Everything buffered has reached the disk now that the sink is closed,
+      // so this is the moment the note can be trusted.
+      await this._saveMeta(sink, true);
       // Partial HLS output is still a playable prefix, so keep it as the result.
       this.emit('paused');
       return { paused: true };
     }
 
+    await fsp.rm(this.metaPath, { force: true }).catch(() => {});
     await fsp.rm(this.filePath, { force: true }).catch(() => {});
     await fsp.rename(this.partPath, this.filePath);
     const stat = await fsp.stat(this.filePath);
@@ -386,7 +525,8 @@ class HlsDownload extends EventEmitter {
         if (!sink.write(buf)) await new Promise((r) => sink.once('drain', r));
         this.downloaded += buf.length;
         this.meter.add(buf.length);
-        this.completed = ++writeAt;
+        this.completed = this._completedBase + ++writeAt;
+        await this._saveMeta(sink);
       }
     };
 

@@ -10,6 +10,37 @@ const { EventEmitter } = require('events');
 
 const NO_CODEC = (v) => !v || v === 'none';
 
+// The most JSON we will hold in memory from one yt-dlp run. A channel with
+// tens of thousands of entries can serialise to hundreds of megabytes, and
+// parsing that costs several times as much again — in the main process, where
+// running out of memory takes the whole app down rather than one download.
+const MAX_JSON_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Stop yt-dlp, and everything yt-dlp started.
+ *
+ * On Windows a plain kill reaches only the process we spawned. yt-dlp's own
+ * children — ffmpeg during a merge, most obviously — survive it, keep writing,
+ * and keep the output file open, so the next attempt cannot even truncate it.
+ * `taskkill /T` walks the tree and is the only reliable way out of that.
+ */
+function killTree(child) {
+  if (!child) return;
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        windowsHide: true, detached: true, stdio: 'ignore',
+      });
+      // taskkill is absent on a stripped-down image, and the failure arrives
+      // as an event rather than a throw; fall back rather than leak a process.
+      killer.on('error', () => { try { child.kill(); } catch { /* already gone */ } });
+      killer.unref();
+      return;
+    } catch { /* could not even spawn it; the plain kill is better than nothing */ }
+  }
+  try { child.kill(); } catch { /* already gone */ }
+}
+
 // Attribute names in the cookie string yt-dlp attaches to a format; anything
 // else is a cookie's own name.
 const COOKIE_ATTRS = /^(domain|path|secure|expires|max-age|version|httponly|samesite|comment|port|discard)$/i;
@@ -252,10 +283,26 @@ function runJson(ytdlpPath, args, signal) {
     const child = spawn(ytdlpPath, args, { windowsHide: true });
     let out = '';
     let err = '';
-    child.stdout.on('data', (d) => { out += d; });
+    let oversize = false;
+    child.stdout.on('data', (d) => {
+      if (oversize) return;
+      if (out.length + d.length > MAX_JSON_BYTES) {
+        // Drop what we have rather than carry it to the end of the run: the
+        // answer is unusable either way, and holding it is the actual risk.
+        oversize = true;
+        out = '';
+        killTree(child);
+        return reject(new Error(
+          'yt-dlp described that page with more data than Fletch can hold (over 64 MB). '
+          + 'If it is a very large channel, download a smaller part of it.'
+        ));
+      }
+      out += d;
+    });
     child.stderr.on('data', (d) => { if (err.length < 512 * 1024) err += d; });
     child.on('error', (e) => reject(new Error(`Could not run yt-dlp: ${e.message}`)));
     child.on('close', (code) => {
+      if (oversize) return; // already rejected, and `out` is gone
       if (code !== 0) {
         const msg = err.split('\n').map((l) => l.replace(/^ERROR:\s*/i, '').trim())
           .filter((l) => l && !/^\[/.test(l)).pop();
@@ -264,7 +311,7 @@ function runJson(ytdlpPath, args, signal) {
       try { resolve(JSON.parse(out)); }
       catch { reject(new Error('yt-dlp returned something that was not JSON.')); }
     });
-    if (signal) signal.addEventListener('abort', () => child.kill(), { once: true });
+    if (signal) signal.addEventListener('abort', () => killTree(child), { once: true });
   });
 }
 
@@ -292,13 +339,45 @@ class YtDlpDownload extends EventEmitter {
   get progress() { return this.progressRatio; }
   get eta() { return this._eta; }
 
-  cancel() { this.state = 'cancelled'; if (this.child) this.child.kill(); }
-  pause() { this.cancel(); this.state = 'paused'; }
+  cancel() {
+    this.state = 'cancelled';
+    if (this.child) killTree(this.child);
+  }
+
+  /**
+   * yt-dlp has no pause, so pausing is a kill plus a promise to come back:
+   * the child goes away and `--continue` picks the half-written file up on the
+   * next run.
+   *
+   * The state is set BEFORE the kill, and not by way of cancel(). Going
+   * through cancel() left the state at 'cancelled' for as long as it took the
+   * child to die, and if the `close` handler ran inside that window the queue
+   * was told the user had cancelled — so a pause dropped the download.
+   */
+  pause() {
+    this.state = 'paused';
+    if (this.child) killTree(this.child);
+  }
 
   start() {
+    // The queue hands this object out before it starts it, so a stop can
+    // already have been asked for. Spawning anyway would leave yt-dlp writing
+    // to a file nobody is waiting for.
+    if (this.state === 'cancelled') return Promise.resolve({ cancelled: true });
+    if (this.state === 'paused') return Promise.resolve({ paused: true });
+
     this.state = 'running';
     const args = ['--no-warnings', '--no-call-home', '--ignore-config', '--newline', '--no-part',
-      '--no-playlist', '-o', this.outPath];
+      '--no-playlist',
+      // Carry on from whatever is already on disk. With --no-part the output
+      // file is the real one, so a pause (which is a kill, see above) leaves a
+      // partial file that yt-dlp can extend instead of fetching it all again.
+      '--continue',
+      // The protocols that end up here are the flaky ones — segmented DASH,
+      // RTMP — where a dropped connection mid-fragment is routine. Giving up
+      // on the first one fails downloads that had only stalled for a moment.
+      '--retries', '10', '--fragment-retries', '10',
+      '-o', this.outPath];
     if (this.formatId) args.push('-f', this.formatId);
     if (this.opts.ffmpegPath) args.push('--ffmpeg-location', this.opts.ffmpegPath);
     if (this.opts.cookieFile) args.push('--cookies', this.opts.cookieFile);
@@ -311,13 +390,25 @@ class YtDlpDownload extends EventEmitter {
     return new Promise((resolve, reject) => {
       const child = spawn(this.bin, args, { windowsHide: true });
       this.child = child;
+      // pause() and cancel() are synchronous and could have fired while the
+      // command line was being assembled, when `this.child` was still null and
+      // there was nothing for them to kill. Catch up here.
+      if (this.state === 'cancelled' || this.state === 'paused') killTree(child);
       let tail = '';
 
       child.stdout.on('data', (d) => {
         for (const line of String(d).split(/\r?\n/)) this._parse(line);
       });
       child.stderr.on('data', (d) => { tail = (tail + d).slice(-4000); });
-      child.on('error', reject);
+      child.on('error', (err) => {
+        this.child = null;
+        // A stop that is already in flight outranks a spawn failure: the user
+        // asked for this to go away, and reporting it as a broken download
+        // would put a red error on a task they simply paused.
+        if (this.state === 'cancelled') return resolve({ cancelled: true });
+        if (this.state === 'paused') return resolve({ paused: true });
+        reject(err);
+      });
       child.on('close', (code) => {
         this.child = null;
         if (this.state === 'cancelled') return resolve({ cancelled: true });

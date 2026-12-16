@@ -110,6 +110,31 @@ function isTorrentSource(value) {
   return false;
 }
 
+const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+/**
+ * The info hash a magnet names, as lowercase hex, or '' if there is none.
+ *
+ * Magnets spell it one of two ways: 40 hex characters, or — from older
+ * indexers and anything that came through a BEP 9 client — 32 base32 ones.
+ * WebTorrent only ever reports the hex form on `torrent.infoHash`, so the
+ * base32 spelling has to be folded into it before the two can be compared.
+ * Without that, resuming a torrent fails to recognise the torrent it already
+ * has and quietly starts a second copy of it.
+ */
+function infoHashFrom(source) {
+  const m = /xt=urn:btih:([a-z0-9]+)/i.exec(String(source || ''));
+  if (!m) return '';
+  const raw = m[1];
+  if (/^[0-9a-f]{40}$/i.test(raw)) return raw.toLowerCase();
+  if (!/^[a-z2-7]{32}$/i.test(raw)) return '';
+  let bits = '';
+  for (const ch of raw.toUpperCase()) bits += BASE32.indexOf(ch).toString(2).padStart(5, '0');
+  let hex = '';
+  for (let i = 0; i + 4 <= bits.length; i += 4) hex += parseInt(bits.slice(i, i + 4), 2).toString(16);
+  return hex.slice(0, 40);
+}
+
 /** The display name a magnet carries, before any metadata arrives. */
 function nameFromMagnet(uri) {
   const m = /[?&]dn=([^&]+)/i.exec(String(uri || ''));
@@ -211,22 +236,60 @@ class TorrentDownload extends EventEmitter {
     } catch { /* already gone */ }
   }
 
+  /** The shape the queue expects when a stop beat us to the starting line. */
+  _stopResult() {
+    return this._stop === 'cancelled' ? { cancelled: true } : { paused: true };
+  }
+
   async start() {
+    // `_stop` is deliberately not cleared here: a pause or cancel that arrived
+    // between construction and this call is a real instruction, and clearing
+    // it would quietly start a download the user has already stopped.
+    if (this._stop) return this._stopResult();
     this.state = 'running';
-    this._stop = null;
     await fsp.mkdir(this.dir, { recursive: true });
 
     const client = await getClient({ maxConns: this.maxConns, useDht: this.useDht });
     this.client = client;
+    // Bringing WebTorrent up takes a moment the first time — it is an ESM
+    // import and a listening socket — and a user who hits Pause during it had
+    // no torrent to pause. Honour it now, before one exists to be left behind.
+    if (this._stop) return this._stopResult();
 
-    const existing = client.torrents.find((t) => t.magnetURI === this.source || t.infoHash === this.source);
-    const torrent = existing || client.add(this.source, {
-      path: this.dir,
-      // Added to the link's own trackers, not instead of them.
-      announce: this.announce || EXTRA_TRACKERS,
-      // Piece order stays WebTorrent's default. Rarest-first was measured
-      // against it on a real swarm and was no faster (3.50 vs 3.71 MB/s).
-    });
+    const wantedHash = infoHashFrom(this.source);
+    const existing = client.torrents.find((t) => (
+      t.magnetURI === this.source
+      || (t.infoHash && (
+        t.infoHash.toLowerCase() === String(this.source).toLowerCase()
+        || (wantedHash && t.infoHash.toLowerCase() === wantedHash)
+      ))
+    ));
+
+    let torrent;
+    if (existing) {
+      torrent = existing;
+      // This is the resume path. The queue builds a brand new downloader and
+      // hands it the same link, and the torrent it finds here is the one our
+      // predecessor paused — still in the client, still paused. Nothing else
+      // in the app will ever un-pause it, so if this call is missed the
+      // download simply sits at whatever percentage it stopped at forever.
+      try { existing.resume(); } catch { /* already running, or going away */ }
+      // A paused torrent stops announcing, so the swarm has long since
+      // forgotten us and the peers it had have dropped the connection. Asking
+      // the trackers again is what actually gets the pieces moving.
+      try {
+        const tracker = existing.discovery && existing.discovery.tracker;
+        if (tracker && typeof tracker.update === 'function') tracker.update();
+      } catch { /* no tracker client on this torrent; the peers we have will do */ }
+    } else {
+      torrent = client.add(this.source, {
+        path: this.dir,
+        // Added to the link's own trackers, not instead of them.
+        announce: this.announce || EXTRA_TRACKERS,
+        // Piece order stays WebTorrent's default. Rarest-first was measured
+        // against it on a real swarm and was no faster (3.50 vs 3.71 MB/s).
+      });
+    }
     this.torrent = torrent;
 
     // Manually supplied peers have to be offered once the torrent has an
@@ -255,10 +318,15 @@ class TorrentDownload extends EventEmitter {
 
     const result = await new Promise((resolve, reject) => {
       this._settle = resolve;
-      let gotMetadata = false;
+
+      // On the resume path the details are already here, so there is nothing
+      // for a metadata timeout to wait for. Arming it anyway would fail a
+      // perfectly healthy download ninety seconds into every resume.
+      const hasMetadata = Boolean(torrent.metadata || torrent.ready || (torrent.files && torrent.files.length));
+      let gotMetadata = hasMetadata;
 
       // A magnet with no reachable peers would otherwise hang indefinitely.
-      const metaTimer = setTimeout(() => {
+      const metaTimer = hasMetadata ? null : setTimeout(() => {
         if (!gotMetadata && !this._stop) {
           reject(new Error(
             'No peers answered within '
@@ -267,10 +335,19 @@ class TorrentDownload extends EventEmitter {
           ));
         }
       }, this.metadataTimeout);
+      const clearMeta = () => { if (metaTimer) clearTimeout(metaTimer); };
+
+      // Pause and cancel are synchronous and can land in the gap between the
+      // constructor and here, while the client was still coming up. Until
+      // `_settle` was assigned there was nobody to tell, so check for one now.
+      if (this._stop) {
+        clearMeta();
+        return resolve(this._stopResult());
+      }
 
       const onMetadata = () => {
         gotMetadata = true;
-        clearTimeout(metaTimer);
+        clearMeta();
         this.size = torrent.length;
         this.emit('stage', '');
         this.emit('meta', {
@@ -280,18 +357,26 @@ class TorrentDownload extends EventEmitter {
         });
       };
 
-      if (torrent.metadata || torrent.files.length) onMetadata();
+      if (hasMetadata) onMetadata();
       else {
         this.emit('stage', 'Finding peers…');
         torrent.once('metadata', onMetadata);
       }
 
+      // A torrent that finished before it was paused has already fired 'done',
+      // and that event fires once. Waiting for it again would hang the queue
+      // on a download that is sitting complete on the disk.
+      if (torrent.done || torrent.progress === 1) {
+        clearMeta();
+        return resolve({ done: true });
+      }
+
       torrent.once('done', () => {
-        clearTimeout(metaTimer);
+        clearMeta();
         resolve({ done: true });
       });
       torrent.once('error', (err) => {
-        clearTimeout(metaTimer);
+        clearMeta();
         reject(err instanceof Error ? err : new Error(String(err)));
       });
     }).finally(() => { this._settle = null; });

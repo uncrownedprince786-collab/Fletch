@@ -51,7 +51,9 @@ const DEFAULTS = {
   // so more workers is more speed; a host that wants fewer says so with a
   // 429, 503 or 403 and the downloader eases off by itself.
   connections: 16,
-  maxConcurrent: 10,
+  // Thirty at once. The queue is only a waiting room for links beyond this,
+  // and a modern connection is wasted servicing ten of them.
+  maxConcurrent: 30,
   speedLimitKbps: 0,
   sortIntoCategories: true,
   maxHeight: 0,
@@ -326,6 +328,45 @@ function startClipboardWatch() {
   }, 900);
 }
 
+/**
+ * Say when downloads finish, without saying it thirty times.
+ *
+ * With the queue running thirty at once, a batch that all lands together used
+ * to mean thirty separate system notifications stacking up the side of the
+ * screen. Anything that arrives within a couple of seconds of the last one is
+ * gathered into a single "N downloads finished" instead. One on its own is
+ * still named, and still opens its folder when clicked, which is the only
+ * reason anybody clicks these.
+ */
+const FINISH_GATHER_MS = 2500;
+let finishedBatch = [];
+let finishTimer = null;
+
+function announceFinished(task) {
+  finishedBatch.push(task);
+  clearTimeout(finishTimer);
+  finishTimer = setTimeout(() => {
+    const batch = finishedBatch;
+    finishedBatch = [];
+    if (!batch.length) return;
+    const one = batch.length === 1 ? batch[0] : null;
+    const n = new Notification({
+      title: one ? 'Download finished' : `${batch.length} downloads finished`,
+      body: one
+        ? (one.filename || one.title)
+        : batch.slice(0, 3).map((t) => t.filename || t.title).join(', ')
+          + (batch.length > 3 ? `, and ${batch.length - 3} more` : ''),
+    });
+    n.on('click', () => {
+      const target = (one || batch[0]);
+      if (target && target.filePath) shell.showItemInFolder(target.filePath);
+      else showWindow();
+    });
+    n.show();
+  }, FINISH_GATHER_MS);
+  finishTimer.unref?.();
+}
+
 // ---------------------------------------------------------------- IPC
 
 function registerIpc() {
@@ -358,6 +399,19 @@ function registerIpc() {
     await manager.remove(id, deleteFile);
     return ok();
   });
+
+  // Bulk controls. The window hands over a list of ids the user has ticked;
+  // every one of these tolerates an id that has since gone away rather than
+  // failing the whole batch over it.
+  const idList = (ids) => (Array.isArray(ids) ? ids : []).filter((x) => typeof x === 'string').slice(0, 5000);
+
+  ipcMain.handle('tasks:removeMany', async (_e, { ids, deleteFiles }) => {
+    try { return ok(await manager.removeMany(idList(ids), Boolean(deleteFiles))); }
+    catch (err) { return bad(err); }
+  });
+  ipcMain.handle('tasks:pauseMany', (_e, { ids }) => ok(manager.pauseMany(idList(ids))));
+  ipcMain.handle('tasks:resumeMany', (_e, { ids }) => ok(manager.resumeMany(idList(ids))));
+  ipcMain.handle('tasks:retryMany', (_e, { ids }) => ok(manager.retryMany(idList(ids))));
   ipcMain.handle('tasks:pauseAll', () => { manager.pauseAll(); return ok(); });
   ipcMain.handle('tasks:resumeAll', () => { manager.resumeAll(); return ok(); });
   ipcMain.handle('tasks:clearCompleted', () => { manager.clearCompleted(); return ok(); });
@@ -569,6 +623,13 @@ if (!gotLock) {
       if (Number(settings.get('connections', 8)) === 8) settings.set('connections', 16);
       settings.set('connectionsRaised', true);
     }
+    // 1.4.0 raised the queue again, from 10 to 30. Same rule once more: a
+    // value still sitting at a previous default moves, a chosen one stays.
+    if (!settings.get('queueCeiling30', false)) {
+      const current = Number(settings.get('maxConcurrent', 30));
+      if (current === 3 || current === 10) settings.set('maxConcurrent', 30);
+      settings.set('queueCeiling30', true);
+    }
     tasksStore = new JsonStore(path.join(userData, 'downloads.json'), { tasks: [] });
     tasksStore.load();
 
@@ -598,9 +659,7 @@ if (!gotLock) {
       }
       if (!settings.get('notifyOnFinish', true)) return;
       if (!Notification.isSupported()) return;
-      const n = new Notification({ title: 'Download finished', body: task.filename || task.title });
-      n.on('click', () => { shell.showItemInFolder(task.filePath); });
-      n.show();
+      announceFinished(task);
     });
 
     manager.on('failed', (task) => {
@@ -701,6 +760,7 @@ if (!gotLock) {
   app.on('before-quit', () => {
     quitting = true;
     clearInterval(clipboardTimer);
+    clearTimeout(finishTimer);
     if (win && !win.isDestroyed()) {
       try { settings.set('windowBounds', win.getBounds()); } catch { /* closing */ }
     }

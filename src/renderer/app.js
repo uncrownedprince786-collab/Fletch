@@ -51,6 +51,13 @@ const state = {
   settings: {},
   history: new Array(70).fill(0),
   seenClipboard: new Set(),
+
+  // Selection lives here rather than in the DOM, because render() throws the
+  // whole list away every 400ms and would take the checkboxes with it.
+  selected: new Set(),
+  selectMode: false,
+  anchorId: null,     // where a shift-click measures its range from
+  visibleIds: [],     // ids of the filtered+searched rows, in the order shown
 };
 
 // ---------------------------------------------------------------- nav
@@ -102,6 +109,169 @@ function renderNav() {
   section('Categories', CATEGORIES);
 }
 
+// ---------------------------------------------------------------- selection
+
+// The order a breakdown reads in: what is happening now, then what is not.
+const STATE_ORDER = ['running', 'analyzing', 'queued', 'paused', 'done', 'error', 'cancelled'];
+
+const PAUSABLE = new Set(['running', 'queued', 'analyzing']);
+const RESUMABLE = new Set(['paused', 'cancelled']);
+
+/** The rows the list is actually showing — filter and search applied. */
+function visibleTasks() {
+  const q = state.search.toLowerCase();
+  return state.tasks.filter(
+    (t) => matchesFilter(t, state.filter)
+      && (!q || `${t.title} ${t.filename} ${t.sourceUrl} ${t.uploader}`.toLowerCase().includes(q))
+  );
+}
+
+function selectedTasks() {
+  if (!state.selected.size) return [];
+  return state.tasks.filter((t) => state.selected.has(t.id));
+}
+
+function toggleOne(id, on) {
+  if (on) state.selected.add(id);
+  else state.selected.delete(id);
+  state.anchorId = id;
+  state.selectMode = state.selected.size > 0;
+}
+
+/**
+ * Shift-click: everything between the last row touched and this one, measured
+ * against what is on screen rather than against the whole task list — the user
+ * is drawing a line through rows they can see.
+ */
+function selectRangeTo(id) {
+  const ids = state.visibleIds;
+  const to = ids.indexOf(id);
+  if (to < 0) return;
+  const from = state.anchorId ? ids.indexOf(state.anchorId) : -1;
+  if (from < 0) { toggleOne(id, true); return; }
+  const lo = Math.min(from, to);
+  const hi = Math.max(from, to);
+  for (let i = lo; i <= hi; i++) state.selected.add(ids[i]);
+  state.selectMode = true;
+  // The anchor stays put, so a second shift-click re-draws from the same end.
+}
+
+function selectAllVisible() {
+  for (const id of state.visibleIds) state.selected.add(id);
+  state.selectMode = state.selected.size > 0;
+  render();
+}
+
+/**
+ * "Select none" lets go of what is on screen, not of everything: a selection
+ * made under one filter survives a trip through another, and undoing a
+ * Select all should not quietly take that with it.
+ */
+function deselectAllVisible() {
+  for (const id of state.visibleIds) state.selected.delete(id);
+  state.selectMode = state.selected.size > 0;
+  state.anchorId = null;
+  render();
+}
+
+function clearSelection() {
+  if (!state.selected.size && !state.selectMode) return;
+  state.selected.clear();
+  state.selectMode = false;
+  state.anchorId = null;
+  render();
+}
+
+/** Mouse handling shared by a row and its checkbox. Returns true if it acted. */
+function selectFromEvent(task, e) {
+  if (e.shiftKey) { selectRangeTo(task.id); render(); return true; }
+  if (e.ctrlKey || e.metaKey || state.selectMode) {
+    toggleOne(task.id, !state.selected.has(task.id));
+    render();
+    return true;
+  }
+  return false;
+}
+
+function selectBox(task) {
+  const box = el('div', 'pick');
+  const cb = el('input');
+  cb.type = 'checkbox';
+  cb.checked = state.selected.has(task.id);
+  cb.tabIndex = -1;
+  cb.setAttribute('aria-label', 'Select this download');
+  box.appendChild(cb);
+  box.title = 'Select — shift-click for a range';
+  // The checkbox is painted from state, never from its own checked flag, so we
+  // cancel the native toggle and let the next render say what it looks like.
+  box.onclick = (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (e.shiftKey) selectRangeTo(task.id);
+    else toggleOne(task.id, !state.selected.has(task.id));
+    render();
+  };
+  return box;
+}
+
+async function bulkAct(method, done, failed) {
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  const r = await fletch.tasks[method](ids);
+  if (!r.ok) { toast(failed, r.error, 'bad'); return; }
+  const n = (r.data && r.data.count) || 0;
+  toast(`${done} ${n} download${n === 1 ? '' : 's'}`);
+}
+
+function renderSelectBar() {
+  const bar = $('#selbar');
+  const n = state.selected.size;
+  if (!n) {
+    if (bar.firstChild) bar.replaceChildren();
+    bar.hidden = true;
+    bar.dataset.sig = '';
+    return;
+  }
+
+  const picked = selectedTasks();
+  const canPause = picked.some((t) => PAUSABLE.has(t.state));
+  const canResume = picked.some((t) => RESUMABLE.has(t.state));
+  const canRetry = picked.some((t) => t.state === 'error');
+  const vis = state.visibleIds;
+  const allOn = vis.length > 0 && vis.every((id) => state.selected.has(id));
+
+  // Rebuilt only when it would actually look different: this runs every 400ms
+  // alongside the list, and a button that is replaced mid-click is a button
+  // that never fires.
+  const sig = `${n}|${canPause}|${canResume}|${canRetry}|${allOn}|${vis.length}`;
+  bar.hidden = false;
+  if (bar.dataset.sig === sig) return;
+  bar.dataset.sig = sig;
+  bar.replaceChildren();
+
+  bar.appendChild(el('span', 'n', `${n} selected`));
+
+  const add = (label, cls, fn) => {
+    const b = el('button', `btn sm ${cls}`.trim(), label);
+    b.onclick = fn;
+    bar.appendChild(b);
+    return b;
+  };
+
+  add(allOn ? 'Select none' : 'Select all', 'ghost', () => {
+    if (allOn) deselectAllVisible();
+    else selectAllVisible();
+  });
+
+  bar.appendChild(el('span', 'spacer'));
+
+  if (canPause) add('Pause', '', () => bulkAct('pauseMany', 'Paused', 'Could not pause those'));
+  if (canResume) add('Resume', '', () => bulkAct('resumeMany', 'Resumed', 'Could not resume those'));
+  if (canRetry) add('Retry', '', () => bulkAct('retryMany', 'Retrying', 'Could not retry those'));
+  add('Delete…', 'danger', bulkRemoveDialog);
+  add('Clear selection', 'ghost', clearSelection);
+}
+
 // ---------------------------------------------------------------- list
 
 function segmentBar(task) {
@@ -130,20 +300,28 @@ function segmentBar(task) {
 }
 
 function renderItem(task) {
-  const item = el('div', `item ${task.state}`);
+  const picked = state.selected.has(task.id);
+  const item = el('div', `item ${task.state}${picked ? ' sel' : ''}`);
   item.dataset.id = task.id;
+  // Plain clicks only do something once selecting has begun, so every existing
+  // row action keeps behaving exactly as it did.
+  item.onclick = (e) => { selectFromEvent(task, e); };
 
   // thumbnail
   const thumb = el('div', 'thumb');
+  const glyph = () => el('span', 'glyph', CATEGORY_ICON[task.category] || '●');
   if (task.thumbnail) {
     const img = el('img');
     img.src = task.thumbnail;
     img.referrerPolicy = 'no-referrer';
-    img.onerror = () => { thumb.replaceChildren(document.createTextNode(CATEGORY_ICON[task.category] || '●')); };
+    // Swap the picture for the category mark without taking the checkbox,
+    // which lives in the same box, down with it.
+    img.onerror = () => { img.replaceWith(glyph()); };
     thumb.appendChild(img);
   } else {
-    thumb.textContent = CATEGORY_ICON[task.category] || '●';
+    thumb.appendChild(glyph());
   }
+  thumb.appendChild(selectBox(task));
   item.appendChild(thumb);
 
   // body
@@ -232,25 +410,32 @@ function renderItem(task) {
 function render() {
   renderNav();
   const list = $('#list');
-  const q = state.search.toLowerCase();
-  const visible = state.tasks.filter(
-    (t) => matchesFilter(t, state.filter)
-      && (!q || `${t.title} ${t.filename} ${t.sourceUrl} ${t.uploader}`.toLowerCase().includes(q))
-  );
+  const visible = visibleTasks();
+
+  // A download that has gone takes its place in the selection with it —
+  // otherwise a bulk delete would keep acting on ids that no longer exist.
+  // One pass over the tasks, so this stays linear however long the list gets.
+  if (state.selected.size) {
+    const live = new Set();
+    for (const t of state.tasks) live.add(t.id);
+    for (const id of state.selected) if (!live.has(id)) state.selected.delete(id);
+    if (!state.selected.size) { state.selectMode = false; state.anchorId = null; }
+  }
+
+  state.visibleIds = visible.map((t) => t.id);
+  list.classList.toggle('selecting', state.selectMode);
+  renderSelectBar();
 
   if (!visible.length) {
     list.replaceChildren(emptyState());
     return;
   }
 
-  // Patch in place where we can: a full rebuild every 400ms would fight the
-  // user's scroll position and kill the progress-bar transitions.
-  const existing = new Map([...list.children].map((c) => [c.dataset.id, c]));
+  // One fragment, one swap: the rows are cheap to build and this is the only
+  // point where the list touches the document, so a rebuild every 400ms costs
+  // a single layout rather than one per row.
   const next = document.createDocumentFragment();
-  for (const task of visible) {
-    next.appendChild(renderItem(task));
-    existing.delete(task.id);
-  }
+  for (const task of visible) next.appendChild(renderItem(task));
   list.replaceChildren(next);
 }
 
@@ -470,6 +655,82 @@ function removeDialog(task) {
       onClick: (close, content) => {
         close();
         fletch.tasks.remove(task.id, Boolean(content._cb && content._cb.checked));
+      },
+    },
+  ]);
+}
+
+/**
+ * Removing many at once.
+ *
+ * The honest part is the checkbox. An unfinished download loses its partial
+ * data whichever way you answer — there is nothing on disk worth keeping — so
+ * the checkbox is only ever about the files that finished, and it says so
+ * rather than letting people read it as "delete everything, twice".
+ */
+function bulkRemoveDialog() {
+  const picked = selectedTasks();
+  if (!picked.length) return;
+  const ids = picked.map((t) => t.id);
+  const n = ids.length;
+  const plural = n === 1 ? '' : 's';
+
+  const counts = new Map();
+  for (const t of picked) counts.set(t.state, (counts.get(t.state) || 0) + 1);
+  const breakdown = STATE_ORDER
+    .filter((s) => counts.has(s))
+    .map((s) => `${counts.get(s)} ${(STATE_LABEL[s] || s).toLowerCase()}`)
+    .join(', ');
+
+  const onDisk = picked.filter((t) => t.state === 'done').length;
+  const unfinished = n - onDisk;
+
+  modal('Remove downloads', (c) => {
+    c.appendChild(el('p', null,
+      `${n} download${plural} will be taken out of the list${breakdown ? ` — ${breakdown}` : ''}.`));
+    if (unfinished) {
+      c.appendChild(el('p', null,
+        `${unfinished} of them ${unfinished === 1 ? 'has' : 'have'} not finished. `
+        + 'Whatever they had downloaded so far is discarded either way.'));
+    }
+
+    const wrap = el('label', 'check');
+    wrap.style.marginTop = '14px';
+    const cb = el('input');
+    cb.type = 'checkbox';
+    wrap.appendChild(cb);
+    const t = el('div');
+    t.appendChild(el('div', 'lab', 'Also delete the downloaded files from disk'));
+    t.appendChild(el('div', 'hint', onDisk
+      ? `This touches only the files already written — the ${onDisk} finished one${onDisk === 1 ? '' : 's'}. `
+        + 'Deleted files are not recoverable from Fletch.'
+      : 'Nothing in this selection has a finished file on disk, so this changes nothing.'));
+    wrap.appendChild(t);
+    c.appendChild(wrap);
+    c._cb = cb;
+  }, [
+    { label: 'Keep them', onClick: (close) => close() },
+    {
+      label: `Remove ${n} download${plural}`,
+      primary: true,
+      onClick: async (close, content) => {
+        const deleteFiles = Boolean(content._cb && content._cb.checked);
+        close();
+        state.selected.clear();
+        state.selectMode = false;
+        state.anchorId = null;
+        render();
+
+        const r = await fletch.tasks.removeMany(ids, deleteFiles);
+        if (!r.ok) { toast('Could not remove them', r.error, 'bad'); return; }
+        const removed = (r.data && r.data.removed) || 0;
+        const failed = (r.data && r.data.failed) || [];
+        toast(`Removed ${removed} download${removed === 1 ? '' : 's'}`,
+          deleteFiles && onDisk ? 'The finished files were deleted too.' : '');
+        if (failed.length) {
+          toast(`${failed.length} could not be removed`,
+            failed[0].error || 'They are still in the list.', 'bad');
+        }
       },
     },
   ]);
@@ -1008,7 +1269,7 @@ function settingsDialog() {
     row.appendChild(a);
     const b = el('div');
     numberField(b, 'maxConcurrent', 'Downloads at once',
-      'Beyond this, new links wait in the queue.', 1, 32);
+      'Up to 30. Beyond this, new links wait in the queue and start as earlier ones finish.', 1, 30);
     row.appendChild(b);
     p.appendChild(row);
 
@@ -1318,12 +1579,26 @@ async function boot() {
   });
 
   document.addEventListener('keydown', (e) => {
-    const typing = /input|textarea/i.test(e.target.tagName);
+    const typing = /input|textarea|select/i.test(e.target.tagName) || e.target.isContentEditable;
+    // A dialog owns the keyboard while it is up: Escape closes it rather than
+    // dropping the selection behind it, and Delete does not fire twice.
+    const dialog = Boolean(document.querySelector('.scrim'));
+
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') { e.preventDefault(); addDialog(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && !typing) {
       fletch.app.clipboard().then((r) => { if (r.ok && /^https?:\/\//i.test(r.data)) addDialog(r.data); });
     }
     if (e.key === '/' && !typing) { e.preventDefault(); $('#search').focus(); }
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !typing && !dialog) {
+      e.preventDefault();
+      selectAllVisible();
+    }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && !typing && !dialog && state.selected.size) {
+      e.preventDefault();
+      bulkRemoveDialog();
+    }
+    if (e.key === 'Escape' && !dialog) clearSelection();
   });
 
   renderGauge();

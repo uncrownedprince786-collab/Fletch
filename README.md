@@ -54,7 +54,10 @@ no paid tier, because there is no tier.
 | **Adaptive concurrency** | A server answering with HTTP 429 is taken at its word — Fletch narrows the pool instead of hammering. *Measured: eased 12 → 3 against a server capping at 3, and still finished intact.* |
 | **Self-healing stalls** | If a server goes quiet, Fletch stops waiting, halves its connections and retries by itself. |
 | **Speed limit** | Across all downloads at once, not per connection. |
-| **Queue** | Concurrency limit, pause/resume all, automatic category folders. |
+| **Queue** | Up to 30 downloads at once, 30 by default. Beyond that, links wait and start as earlier ones finish. |
+| **Select many at once** | Tick the rows you want — running, paused, queued, finished or failed, in any mix — and pause, resume, retry or remove the lot. Shift-click takes a range; Ctrl+A takes everything on screen. Removing offers to delete the files too, off by default. |
+| **Pause that actually pauses** | Any download stops where it is, including one still being inspected or part-way through joining its video and audio, and resumes from there — even while "Pause all" is on. |
+| **Automatic category folders** | Video, Audio, Documents, Programs, Archives, Images and Torrents each get their own. |
 
 ### Video
 

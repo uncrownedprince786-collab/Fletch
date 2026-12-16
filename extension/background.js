@@ -4,7 +4,21 @@
 // at 127.0.0.1, using a token the user pastes in once. It never sends a page,
 // a cookie or a browsing record anywhere else.
 
-const DEFAULTS = { port: 47809, token: '', takeover: true, skipExt: '' };
+// chrome.storage.local.get hands back only the keys it is asked for, so every
+// setting the background script reads has to be named here. One that is not
+// reads as undefined however carefully the options page saved it.
+const DEFAULTS = {
+  port: 47809,
+  token: '',
+  takeover: true,
+  skipExt: '',
+  shareCookies: true,
+  downloadDir: '',
+  // What Fletch will run at once. The app is the authority and says so over
+  // /config; this is only what to assume until it has been asked.
+  maxConcurrent: 30,
+  configAt: 0,
+};
 
 const MEDIA_RE = /\.(m3u8|mpd|mp4|webm|mkv|mov|avi|flv|m4v|ts|mp3|m4a|aac|ogg|opus|flac|wav)(\?|$)/i;
 const MEDIA_TYPE_RE = /^(video|audio)\//i;
@@ -18,6 +32,28 @@ let lastSendError = '';
 
 function config() {
   return new Promise((resolve) => chrome.storage.local.get(DEFAULTS, resolve));
+}
+
+/**
+ * Run storage read-modify-writes one at a time.
+ *
+ * Every record this script keeps across a service-worker restart lives in
+ * chrome.storage.session, and each update is a read, a change and a write.
+ * Downloads arrive in bursts, so two of those interleave readily, and the
+ * second write then lands on a copy taken before the first — losing the entry
+ * that says "this one has already been dealt with". A lost entry there is
+ * exactly a download handled twice.
+ */
+let gate = Promise.resolve();
+function serialised(work) {
+  const run = gate.then(work, work);
+  gate = run.then(() => {}, () => {});
+  return run;
+}
+
+function newRequestId() {
+  if (globalThis.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /**
@@ -70,6 +106,31 @@ async function collectCookies(url) {
   }
 }
 
+/**
+ * What the app has told us about itself: where it saves, and how much it will
+ * run at once.
+ *
+ * The second figure is what this extension paces itself against, so it is
+ * asked for rather than guessed. A number written down here would drift away
+ * from the app's own the first time the user changed it.
+ */
+const CONFIG_REFRESH_MS = 10 * 60 * 1000;
+
+async function refreshAppConfig(port, token) {
+  if (!token) return;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/config`, {
+      headers: { Authorization: `Bearer ${token}`, ...identityHeaders() },
+    });
+    if (!res.ok) return;
+    const cfg = await res.json();
+    const next = { configAt: Date.now() };
+    if (cfg.downloadDir) next.downloadDir = cfg.downloadDir;
+    if (Number(cfg.maxConcurrent) > 0) next.maxConcurrent = Number(cfg.maxConcurrent);
+    await chrome.storage.local.set(next);
+  } catch { /* config is optional; the stored figures stand */ }
+}
+
 async function ensurePaired(force = false) {
   const { port, token } = await config();
   if (token && !force) return token;
@@ -79,17 +140,7 @@ async function ensurePaired(force = false) {
     const data = await res.json();
     if (!data.token) return null;
     await chrome.storage.local.set({ token: data.token, port: data.port || port });
-    // Fetch Fletch's config so the browser download fallback can save to
-    // the right folder.
-    try {
-      const cfgRes = await fetch(`http://127.0.0.1:${data.port || port}/config`, {
-        headers: { Authorization: `Bearer ${data.token}`, ...identityHeaders() },
-      });
-      if (cfgRes.ok) {
-        const cfg = await cfgRes.json();
-        if (cfg.downloadDir) await chrome.storage.local.set({ downloadDir: cfg.downloadDir });
-      }
-    } catch { /* config is optional */ }
+    await refreshAppConfig(data.port || port, data.token);
     return data.token;
   } catch {
     return null; // app not running yet; we will try again on the next action
@@ -126,38 +177,148 @@ async function launchFletch(link) {
   }
 }
 
-async function send(payload, quiet = false, endpoint = '/add') {
-  const cfg = await config();
-  const port = cfg.port;
-  const token = cfg.token || await ensurePaired();
+// ------------------------------------------------------- submitting a link
 
-  // Carry the signed-in session for the site being downloaded from, so Fletch
-  // is not turned away at the door while the browser is logged in.
-  if (cfg.shareCookies && payload && payload.url && !payload.cookies) {
-    const cookies = await collectCookies(payload.url);
-    if (cookies.length) payload = { ...payload, cookies };
+// Query parameters that change on every request without changing the file:
+// the expiry and signature a CDN mints fresh each time, cache busters, and the
+// analytics tail a share link picks up on the way. Two addresses differing
+// only in these name the same download.
+const VOLATILE_PARAM = /^(utm_|_ga|_gl|fbclid|gclid|msclkid|igshid)/i;
+const VOLATILE_EXACT = /^(e|t|ts|time|timestamp|expire|expires|expiry|exp|sig|signature|hmac|policy|nonce|cb|cachebust|rand|_)$/i;
+
+/**
+ * One address for one file, so the same file cannot be submitted under two.
+ *
+ * The fragment never reaches a server at all, and a signed URL is a different
+ * string on every request for a file that has not changed — neither is a
+ * difference worth queueing a second download over.
+ */
+function normaliseUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  if (/^magnet:/i.test(value)) {
+    // A magnet is its info hash; the trackers and display name hung off it
+    // differ between the pages that link to the same torrent.
+    const xt = /xt=urn:[a-z0-9]+:([a-z0-9]+)/i.exec(value);
+    return xt ? `magnet:${xt[1].toLowerCase()}` : value.slice(0, 512);
   }
+  try {
+    const u = new URL(value);
+    u.hash = '';
+    u.username = '';
+    u.password = '';
+    for (const key of [...u.searchParams.keys()]) {
+      if (VOLATILE_PARAM.test(key) || VOLATILE_EXACT.test(key)) u.searchParams.delete(key);
+    }
+    // The host is case-insensitive; the path is emphatically not, and lower
+    // casing it would merge two files whose names differ only in case.
+    return `${u.protocol}//${u.host.toLowerCase()}${u.pathname}${u.search}`.slice(0, 512);
+  } catch {
+    return value.slice(0, 512);
+  }
+}
+
+// Links handed to Fletch recently. Kept in session storage for the same reason
+// as the hand-back record below: the service worker is stopped whenever it
+// falls idle, and a submission forgotten that way is one the next event will
+// make again.
+const SUBMITTED_KEY = 'submitted';
+const SUBMITTED_MS = 5 * 60 * 1000;
+const SUBMITTED_MAX = 200;
+
+/**
+ * Claim this link, or report that it is already spoken for.
+ *
+ * Everything that can queue a download — the menus, the popup, the in-page
+ * grabber, the download takeover, a retry after a lost answer — comes through
+ * send(), so this is the only place the guard has to hold. The claim carries
+ * the id the request will be stamped with, so a second attempt at the same
+ * link really is the same request as far as the app is concerned.
+ */
+async function claimSubmission(url) {
+  const key = normaliseUrl(url);
+  if (!key) return { key: '', fresh: true, requestId: newRequestId() };
+  return serialised(async () => {
+    const stored = await chrome.storage.session.get(SUBMITTED_KEY);
+    const map = stored[SUBMITTED_KEY] || {};
+    const now = Date.now();
+    for (const [k, entry] of Object.entries(map)) {
+      if (!entry || now - entry.at > SUBMITTED_MS) delete map[k];
+    }
+    const held = map[key];
+    // Deliberately not refreshed on a hit: the window runs from the first
+    // submission, so a link really can be fetched again five minutes later,
+    // while something resubmitting it in a loop never gets through.
+    if (held) return { key, fresh: false, requestId: held.id };
+
+    const requestId = newRequestId();
+    map[key] = { at: now, id: requestId };
+    const keys = Object.keys(map);
+    if (keys.length > SUBMITTED_MAX) {
+      keys.sort((a, b) => map[a].at - map[b].at)
+        .slice(0, keys.length - SUBMITTED_MAX)
+        .forEach((k) => delete map[k]);
+    }
+    await chrome.storage.session.set({ [SUBMITTED_KEY]: map });
+    return { key, fresh: true, requestId };
+  });
+}
+
+/** Give the claim back, for a link that in the end went nowhere. */
+async function releaseSubmission(key) {
+  if (!key) return;
+  await serialised(async () => {
+    const stored = await chrome.storage.session.get(SUBMITTED_KEY);
+    const map = stored[SUBMITTED_KEY] || {};
+    delete map[key];
+    await chrome.storage.session.set({ [SUBMITTED_KEY]: map });
+  });
+}
+
+/**
+ * Post one link to Fletch, retrying once in a way that cannot double it up.
+ *
+ * A broken connection says nothing about whether Fletch took the link: the
+ * answer may simply have been lost on the way back. Going straight to the
+ * fletch:// hand-off there is how the same file ends up queued twice, so the
+ * app is asked whether it is there at all first, and the retry carries the id
+ * of the attempt it repeats, which the app recognises.
+ */
+async function deliver(payload, requestId, cfg, quiet, endpoint) {
+  const port = cfg.port;
+  let token = cfg.token || await ensurePaired();
   if (!token) {
     // Not paired means the app is not there to pair with. Return a special
     // result so the caller can trigger the fletch:// protocol via a hidden
     // iframe instead of creating a visible browser tab.
     return { needProtocol: true, url: payload && payload.url };
   }
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-        ...identityHeaders(),
-      },
-      body: JSON.stringify(payload),
-    });
-    if (res.status === 401) {
+
+  const body = JSON.stringify({ ...payload, requestId });
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let res;
+    try {
+      res = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...identityHeaders(),
+        },
+        body,
+      });
+    } catch {
+      appSeenAt = 0; // whatever we thought a moment ago, ask again
+      if (attempt === 0 && await appIsRunning()) continue;
+      return { needProtocol: true, url: payload && payload.url };
+    }
+
+    if (res.status === 401 && attempt === 0) {
       // The app regenerated its token. Pair again and retry once, rather than
       // sending the user off to copy a new one.
       const fresh = await ensurePaired(true);
-      if (fresh) return send(payload, quiet, endpoint);
+      if (fresh) { token = fresh; continue; }
       if (!quiet) notify('Fletch would not accept this', 'Try restarting Fletch.');
       return null;
     }
@@ -168,16 +329,41 @@ async function send(payload, quiet = false, endpoint = '/add') {
       if (!quiet) notify('Fletch could not take that', lastSendError);
       return null;
     }
+
     lastSendError = '';
     const data = await res.json();
     const n = (data.added || []).length;
     if (!quiet) notify('Sent to Fletch', n === 1 ? (data.added[0].title || 'Queued.') : `${n} links queued.`);
     return data;
-  } catch (err) {
-    // The app was closed between the pairing check and the request, or the
-    // port moved. Return needProtocol so the caller can trigger the protocol.
-    return { needProtocol: true, url: payload && payload.url };
   }
+  return null;
+}
+
+async function send(payload, quiet = false, endpoint = '/add') {
+  const cfg = await config();
+
+  // Claimed before anything else is done for this link: reading the browser's
+  // cookies for a URL that is about to be dropped is work nobody asked for.
+  const claim = await claimSubmission(payload && payload.url);
+  if (!claim.fresh) {
+    if (!quiet) notify('Fletch already has this', 'It was sent a moment ago.');
+    return { duplicate: true, url: payload && payload.url };
+  }
+
+  // Carry the signed-in session for the site being downloaded from, so Fletch
+  // is not turned away at the door while the browser is logged in.
+  if (cfg.shareCookies && payload && payload.url && !payload.cookies) {
+    const cookies = await collectCookies(payload.url);
+    if (cookies.length) payload = { ...payload, cookies };
+  }
+
+  const result = await deliver(payload, claim.requestId, cfg, quiet, endpoint);
+  // Fletch answered and refused. Nothing is queued and the caller is about to
+  // fall back to the browser, so the link is let go rather than held shut for
+  // the next five minutes. A hand-off over fletch:// keeps its claim: the link
+  // is on its way, only by another road.
+  if (result === null) await releaseSubmission(claim.key);
+  return result;
 }
 
 function notify(title, message) {
@@ -259,17 +445,21 @@ async function handedBackMap() {
 }
 
 async function wasHandedBack(urls) {
-  const map = await handedBackMap();
-  return urls.some((url) => map[url]);
+  return serialised(async () => {
+    const map = await handedBackMap();
+    return urls.some((url) => map[url]);
+  });
 }
 
 async function markHandedBack(urls, mark = true) {
-  const map = await handedBackMap();
-  for (const url of urls) {
-    if (mark) map[url] = Date.now();
-    else delete map[url];
-  }
-  await chrome.storage.session.set({ [HANDBACK_KEY]: map });
+  return serialised(async () => {
+    const map = await handedBackMap();
+    for (const url of urls.filter(Boolean)) {
+      if (mark) map[url] = Date.now();
+      else delete map[url];
+    }
+    await chrome.storage.session.set({ [HANDBACK_KEY]: map });
+  });
 }
 
 // Nobody clicks ten downloads in a second. A burst on this scale means
@@ -284,12 +474,30 @@ async function markHandedBack(urls, mark = true) {
 // the harmless direction.
 const BURST_KEY = 'takeoverBurst';
 const BURST_WINDOW_MS = 10 * 1000;
-// Twelve in ten seconds. Set so that clicking a batch of links by hand is
-// never caught, while the runaway that prompted this — which managed about
-// two and a half files a second, for minutes — trips it within about five
-// seconds of starting.
-const BURST_LIMIT = 12;
 const BURST_COOLDOWN_MS = 60 * 1000;
+
+// Twelve takeovers inside the window is already several times faster than
+// anyone clicks. This is a rate, not a queue depth: how many downloads Fletch
+// is willing to run at once says nothing about how many a page should be
+// allowed to start on its own, and a runaway is exactly the fault this net
+// exists to catch. So the queue setting can only lower it, never raise it.
+const BURST_CEILING = 12;
+
+/**
+ * The ceiling: no more at once than Fletch will actually run, and never more
+ * than a person could plausibly have asked for.
+ *
+ * Taking over more than the app can start achieves nothing but a longer queue,
+ * so a small queue lowers this — the figure comes from /config rather than
+ * being a second number here to go quietly out of date. A large queue does not
+ * raise it, because the thing being measured is a page firing downloads by
+ * itself, and no queue size makes that something the user wanted.
+ */
+async function burstLimit() {
+  const { maxConcurrent } = await config();
+  const queue = Math.max(1, Number(maxConcurrent) || DEFAULTS.maxConcurrent);
+  return Math.min(queue, BURST_CEILING);
+}
 
 /**
  * Record this takeover and say whether the extension should stand down.
@@ -299,25 +507,28 @@ const BURST_COOLDOWN_MS = 60 * 1000;
  * worker, which is precisely when a runaway would be at its worst.
  */
 async function burstTripped() {
-  const now = Date.now();
-  const stored = await chrome.storage.session.get(BURST_KEY);
-  const state = stored[BURST_KEY] || { times: [], until: 0 };
+  const limit = await burstLimit();
+  return serialised(async () => {
+    const now = Date.now();
+    const stored = await chrome.storage.session.get(BURST_KEY);
+    const state = stored[BURST_KEY] || { times: [], until: 0 };
 
-  if (state.until > now) return true; // still standing down
+    if (state.until > now) return true; // still standing down
 
-  const times = (state.times || []).filter((t) => now - t < BURST_WINDOW_MS);
-  times.push(now);
+    const times = (state.times || []).filter((t) => now - t < BURST_WINDOW_MS);
+    times.push(now);
 
-  const tripped = times.length > BURST_LIMIT;
-  if (tripped) state.until = now + BURST_COOLDOWN_MS;
-  state.times = times;
-  await chrome.storage.session.set({ [BURST_KEY]: state });
+    const tripped = times.length > limit;
+    if (tripped) state.until = now + BURST_COOLDOWN_MS;
+    state.times = times;
+    await chrome.storage.session.set({ [BURST_KEY]: state });
 
-  if (tripped) {
-    notify('Fletch has stepped back',
-      'Downloads were arriving faster than anyone could click. Your browser is handling them for the next minute.');
-  }
-  return tripped;
+    if (tripped) {
+      notify('Fletch has stepped back',
+        'Downloads were arriving faster than anyone could click. Your browser is handling them for the next minute.');
+    }
+    return tripped;
+  });
 }
 
 // Whether the app is up, asked before anything is cancelled so that a closed
@@ -328,15 +539,20 @@ let appSeenOk = false;
 
 async function appIsRunning() {
   if (Date.now() - appSeenAt < 5000) return appSeenOk;
-  const { port } = await config();
+  const cfg = await config();
   const signal = AbortSignal.timeout ? AbortSignal.timeout(1500) : undefined;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/ping`, { signal });
+    const res = await fetch(`http://127.0.0.1:${cfg.port}/ping`, { signal });
     appSeenOk = res.ok;
   } catch {
     appSeenOk = false;
   }
   appSeenAt = Date.now();
+  // The app is here and we have not asked it about itself in a while. Done on
+  // this path rather than a timer because a service worker cannot keep one.
+  if (appSeenOk && Date.now() - Number(cfg.configAt || 0) > CONFIG_REFRESH_MS) {
+    refreshAppConfig(cfg.port, cfg.token).catch(() => {});
+  }
   return appSeenOk;
 }
 
@@ -392,14 +608,21 @@ chrome.downloads.onCreated.addListener(async (item) => {
     show: false,
   }, true);
 
-  if (sent) {
+  // This link went to Fletch moments ago. Chrome starting it again is the
+  // browser's own retry, or a page asking twice — either way Fletch has it,
+  // and handing it back now would fetch a second copy of the same file.
+  if (sent && sent.duplicate) return;
+
+  if (sent && !sent.needProtocol) {
     const name = (sent.added && sent.added[0] && sent.added[0].title) || 'Queued in Fletch.';
     notify('Caught by Fletch', name);
     return;
   }
 
-  // Fletch answered the ping and then refused the download: put it back the
-  // way it was.
+  // Fletch refused the download, or went away between the ping and the
+  // request. Either way nothing is queued — a truthy answer was once taken as
+  // success here, which lost the file altogether — so put it back the way it
+  // was.
   await markHandedBack(urls);
   try {
     await chrome.downloads.download({ url });
@@ -454,31 +677,68 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 // When Fletch cannot download a file (TLS fingerprinting, 403, etc.), the
 // browser downloads it instead. Track progress and report to Fletch.
 
-const browserDownloads = new Map(); // downloadId -> { url, filePath, size }
+// downloadId -> { url, filePath, size, startId, doneId }. In session storage
+// rather than a Map: a download outlives the service worker easily, and a
+// record lost with the worker is a download Fletch is left waiting on for ever.
+const BROWSER_KEY = 'browserDownloads';
+
+async function rememberBrowserDownload(id, info) {
+  await serialised(async () => {
+    const stored = await chrome.storage.session.get(BROWSER_KEY);
+    const map = stored[BROWSER_KEY] || {};
+    map[String(id)] = info;
+    await chrome.storage.session.set({ [BROWSER_KEY]: map });
+  });
+}
+
+/**
+ * The record for this download, taken away in the same breath when it is over.
+ *
+ * Chrome will report a download finishing more than once — a 'complete' and
+ * the byte count that comes with it, a cancellation that arrives after the
+ * file is already there. Removing the record inside the same serialised turn
+ * that reads it means the second report finds nothing and says nothing, so an
+ * ending reaches Fletch exactly once.
+ */
+async function takeBrowserDownload(id, finished) {
+  return serialised(async () => {
+    const stored = await chrome.storage.session.get(BROWSER_KEY);
+    const map = stored[BROWSER_KEY] || {};
+    const info = map[String(id)];
+    if (!info) return null;
+    if (finished) {
+      delete map[String(id)];
+      await chrome.storage.session.set({ [BROWSER_KEY]: map });
+    }
+    return info;
+  });
+}
 
 chrome.downloads.onChanged.addListener(async (delta) => {
   if (!delta || delta.id == null) return;
-  const info = browserDownloads.get(delta.id);
+  const state = delta.state && delta.state.current;
+  const over = state === 'complete' || state === 'interrupted';
+  const info = await takeBrowserDownload(delta.id, over);
   if (!info) return;
 
-  if (delta.state && delta.state.current === 'complete') {
+  if (state === 'complete') {
     const items = await new Promise((r) => chrome.downloads.search({ id: delta.id }, r));
     const item = items && items[0];
     await reportBrowserDownload('done', {
       browserDownloadId: delta.id,
       url: info.url,
+      requestId: info.doneId,
       filePath: item ? item.filename : info.filePath,
       downloaded: item ? item.fileSize : info.size,
       size: item ? item.fileSize : info.size,
     });
-    browserDownloads.delete(delta.id);
-  } else if (delta.state && delta.state.current === 'interrupted') {
+  } else if (state === 'interrupted') {
     await reportBrowserDownload('done', {
       browserDownloadId: delta.id,
       url: info.url,
+      requestId: info.doneId,
       error: (delta.error && delta.error.current) || 'Download interrupted',
     });
-    browserDownloads.delete(delta.id);
   } else if (delta.bytesReceived && delta.bytesReceived.current != null) {
     const items = await new Promise((r) => chrome.downloads.search({ id: delta.id }, r));
     const item = items && items[0];
@@ -528,6 +788,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     const endpoint = msg.type === 'grab-video' ? '/add-and-wait' : '/add';
     send({ ...msg.payload, show: false }, true, endpoint)
       .then(async (r) => {
+        if (r && r.duplicate) { reply({ ok: true, reason: '' }); return; }
         if (r && r.needProtocol) {
           // Fletch is not running. Trigger the fletch:// protocol via a
           // hidden iframe so no visible tab or popup appears. Windows will
@@ -544,7 +805,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
         // Fletch could not download (TLS fingerprinting, 403, connection
         // reset, etc.). Fall back to the browser's own download mechanism.
         try {
-          const cfg = await new Promise((r) => chrome.storage.local.get({ downloadDir: '' }, r));
+          const cfg = await config();
           const opts = { url: msg.payload.url };
           let name = msg.payload.url.split('/').pop().split('?')[0] || 'download';
           if (!name.includes('.')) name += '.mp4';
@@ -558,13 +819,29 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
               opts.filename = 'Fletch/' + name;
             }
           }
+          // This download is the extension's own, standing in for Fletch. The
+          // takeover listener must leave it alone: cancelling it would stop
+          // the very file we are here to fetch, hand it back to Fletch, which
+          // has just refused it, and start the round again.
+          await markHandedBack([msg.payload.url]);
           const downloadId = await chrome.downloads.download(opts);
-          browserDownloads.set(downloadId, { url: msg.payload.url, filePath: opts.filename || name, size: null });
+          // Both ids are settled now rather than at the moment each report is
+          // sent, so a report that has to be repeated repeats itself exactly
+          // and Fletch recognises it instead of making a second task of it.
+          const startId = newRequestId();
+          const doneId = newRequestId();
+          await rememberBrowserDownload(downloadId, {
+            url: msg.payload.url,
+            filePath: opts.filename || name,
+            size: null,
+            startId,
+            doneId,
+          });
           await reportBrowserDownload('start', {
             browserDownloadId: downloadId,
             url: msg.payload.url,
+            requestId: startId,
             filename: name,
-            filePath: opts.filename || name,
           });
           reply({ ok: true, reason: '' });
         } catch (e) {

@@ -1,6 +1,7 @@
 'use strict';
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 
 const UA_DESKTOP =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -227,8 +228,15 @@ function isHttpUrl(url) {
   try { return /^https?:$/.test(new URL(String(url)).protocol); } catch { return false; }
 }
 
+/**
+ * An id for one task. Time-ordered so the list sorts sensibly even when two
+ * arrive in the same millisecond, and random from the system's own source
+ * rather than Math.random — thirty links added at once is exactly the moment
+ * a weak generator hands out the same id twice, and two tasks sharing an id
+ * share a file, a temp folder, and a pause button.
+ */
 function newId() {
-  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  return Date.now().toString(36) + crypto.randomBytes(6).toString('hex');
 }
 
 module.exports = {
